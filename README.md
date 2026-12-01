@@ -1,2 +1,2 @@
 # Projekt-PSIO
-ignal and image processing
+Signal and image processing final project
