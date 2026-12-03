@@ -62,7 +62,7 @@ class video_processor:
         return regions
 
     def detect_card_in_frame(self, region_frame, templates:dict, error_thresh):
-
+        #TODO: = wykrywanie 10
         resized_region_frame = cv2.resize(
             region_frame,
             (50, 75),
@@ -120,9 +120,6 @@ class video_processor:
 
             pair_window_name = f"para_{match_idx}"
             return (pair_window_name, connected_image)
-
-
-
 
 if __name__ == "__main__":
     RECORDING_FPS_COUNT = 30 # ilość fps na nagraniu
