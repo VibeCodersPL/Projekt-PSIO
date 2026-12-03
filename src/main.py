@@ -53,10 +53,10 @@ if __name__ == "__main__":
 
 
     open_pair_windows = set()
-
+    running = True
     while True:
-        
-        src_frame = vid.get_frame()
+        if running:
+            src_frame = vid.get_frame()
         gray = cv2.cvtColor(src_frame, cv2.COLOR_BGR2GRAY)
         binary = ((gray < threshold_otsu(gray)) * 255).astype(np.uint8)
         binary = closing(binary)
@@ -118,7 +118,9 @@ if __name__ == "__main__":
         sleep(1 / 30)
         key = wr.render_window(src_frame)
         stats_rend.render_window(binary)
-
+        if key in (ord('p'), ord('P')):
+            running = not running
+        
         if key in (ord("q"), ord("Q"), 27):
             break
 
