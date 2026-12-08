@@ -125,6 +125,8 @@ class video_processor:
             pair_window_name = f"para_{match_idx}"
             return (pair_window_name, connected_image)
 
+
+    @classmethod
     def _merge_bboxes(self, bboxes):
         # laczenie bboxow w liste
         if not bboxes:
@@ -188,6 +190,9 @@ class video_processor:
 
         return (dealer_zone, (player_zone, split_zones))
 
+
+
+
 if __name__ == "__main__":
     RECORDING_FPS_COUNT = 30 # ilość fps na nagraniu
     wr = window_renderer("player") #renderer obrazu kamery - nagrania, nie zmieni
@@ -197,12 +202,16 @@ if __name__ == "__main__":
     cards_names = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
     templates = processor.generate_templates(cards_names) #otwarcie plików z src/normalized_cards i umieszczenie ich w tablicy - jako szablony do rozpoznawania kart
     open_pair_windows = set() # zbiór wszystkich nazw okienek - bedzie potrzebny do wykrywania które trzeba zamknąć, bo znikły pary
-    running = True
-    
+    running = False
+    input_frame = cv2.imread(filename='src/karty_po_splicie.jpg')
+    input_frame = cv2.resize(input_frame, (400,600))
+
     while True:
         if running:
-            src_frame = vid.get_frame() # jeżeli działa to pobiera klastkle - przyciskiem p można sobie zastopować program
-
+            src_frame = vid.get_frame # jeżeli działa to pobiera klastkle - przyciskiem p można sobie zastopować program
+        else:
+            src_frame = input_frame.copy()
+            
         dealer_zone, (player_zone, split_zones) = processor.detect_game_zones(
             src_frame, min_card_area=1500, split_gap=40
         )
@@ -223,6 +232,8 @@ if __name__ == "__main__":
         binary_frame = processor.convert_to_binary(src_frame) # przerobienie na obraz binarny - czarno biały
         regions = processor.get_regions_from_binary(binary_frame) #robi regiony z obrazu który mu damy - można cały ekran, można tylko dany fragment - przyjmuje obraz czarno biały
         filtered_regions = [reg for reg in regions if 80 < reg.area < 300] # wybranie tylko regionów które mnie interesowały - znacznikow kart - po powierzchni
+
+
 
         current_pair_windows = set() # zbiór nazw okienek obecnych par
         match_idx = 0
