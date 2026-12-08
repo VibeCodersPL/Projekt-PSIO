@@ -128,6 +128,141 @@ class video_processor:
             pair_window_name = f"para_{match_idx}"
             return (pair_window_name, connected_image)
 
+    def order_card_corners(self, points: np.ndarray) -> np.ndarray:
+        """
+        Porządkuje 4 wierzchołki prostokąta karty w stałej kolejności:
+        [lewy-górny, prawy-górny, prawy-dolny, lewy-dolny]
+        oraz wymusza pionową orientację (portret).
+
+        Argumenty:
+            points: Tablica numpy o kształcie (4, 2) zawierająca współrzędne (x, y) rogów karty.
+
+        Zwraca:
+            Uporządkowaną tablicę numpy (4, 2) typu float32 gotową do transformacji perspektywicznej.
+        """
+        ordered = np.zeros((4, 2), dtype=np.float32)
+
+        # Lewy-górny róg ma najmniejszą sumę współrzędnych (x + y),
+        # a prawy-dolny róg ma największą sumę (x + y).
+        coordinate_sums = points.sum(axis=1)
+        ordered[0] = points[np.argmin(coordinate_sums)]
+        ordered[2] = points[np.argmax(coordinate_sums)]
+
+        # Prawy-górny róg ma najmniejszą różnicę (y - x),
+        # a lewy-dolny róg ma największą różnicę (y - x).
+        coordinate_diffs = np.diff(points, axis=1)
+        ordered[1] = points[np.argmin(coordinate_diffs)]
+        ordered[3] = points[np.argmax(coordinate_diffs)]
+
+        # Obliczamy szerokość (górna krawędź) i wysokość (lewa krawędź) wykrytej karty.
+        top_width = np.linalg.norm(ordered[1] - ordered[0])
+        left_height = np.linalg.norm(ordered[3] - ordered[0])
+
+        # Jeśli karta leży poziomo (szerokość > wysokość), przesuwamy cyklicznie listę rogów o 1 miejsce.
+        # Dzięki temu warpPerspective obróci kartę o 90 stopni i ustawi ją pionowo.
+        if top_width > left_height:
+            ordered = np.roll(ordered, 1, axis=0)
+
+        return ordered
+
+    def extract_upright_cards(
+            self, frame: np.ndarray, card_width: int = 200, card_height: int = 300
+    ) -> list[np.ndarray]:
+        """
+        Wykrywa wszystkie karty na klatce obrazu, rozdziela karty leżące blisko siebie,
+        a następnie prostuje każdą z nich do pionowego prostokąta o stałych wymiarach.
+
+        Sposób użycia:
+            cards = processor.extract_upright_cards(frame)
+            for card in cards:
+                # Lewy górny róg z wartością karty ma zawsze te same współrzędne:
+                corner = card[10:95, 5:55]
+
+        Argumenty:
+            frame: Klatka wejściowa w formacie BGR (np. z cv2.VideoCapture lub cv2.imread).
+            card_width: Docelowa szerokość wyprostowanej karty w pikselach (domyślnie 200).
+            card_height: Docelowa wysokość wyprostowanej karty w pikselach (domyślnie 300).
+
+        Zwraca:
+            Lista wyprostowanych, pionowych obrazów kart (każdy o wymiarach card_height x card_width).
+        """
+        # 1. Konwersja do skali szarości i lekkie rozmycie w celu redukcji szumu i drobnych wzorów tła.
+        gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        blurred_frame = cv2.GaussianBlur(gray_frame, (5, 5), 0)
+
+        # 2. Globalne progowanie Otsu oddziela jasne karty (białe) od ciemniejszego tła (czarne).
+        _, otsu_binary = cv2.threshold(
+            blurred_frame, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+
+        # 3. Operacja Black-Hat wykrywa wąskie ciemne szczeliny między kartami stykającymi się bokami.
+        # Jeśli bardzo bliskie karty nadal się sklejają, można zmniejszyć próg z 20 na np. 15.
+        seam_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+        blackhat = cv2.morphologyEx(blurred_frame, cv2.MORPH_BLACKHAT, seam_kernel)
+        _, dark_seams = cv2.threshold(blackhat, 20, 255, cv2.THRESH_BINARY)
+
+        # Wycinamy wykryte ciemne szczeliny z maski kart, aby sąsiednie karty nie zlewały się w jeden obiekt.
+        cards_without_seams = cv2.bitwise_and(
+            otsu_binary, cv2.bitwise_not(dark_seams)
+        )
+
+        # 4. Otwarcie morfologiczne (erozja -> dylatacja) poszerza przerwy między kartami i usuwa drobny szum.
+        open_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+        separated_binary = cv2.morphologyEx(
+            cards_without_seams, cv2.MORPH_OPEN, open_kernel
+        )
+
+        # 5. Szukamy wyłącznie zewnętrznych konturów (symbole wewnątrz kart są ignorowane).
+        contours, _ = cv2.findContours(
+            separated_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+
+        # Docelowe współrzędne narożników dla wyprostowanej, pionowej karty.
+        destination_points = np.array(
+            [
+                [0, 0],
+                [card_width - 1, 0],
+                [card_width - 1, card_height - 1],
+                [0, card_height - 1],
+            ],
+            dtype=np.float32,
+        )
+
+        frame_area = frame.shape[0] * frame.shape[1]
+        upright_cards = []
+
+        for contour in contours:
+            # Odrzucamy obiekty zbyt małe (szum tła) oraz zbyt duże (np. cały stół).
+            contour_area = cv2.contourArea(contour)
+            if contour_area < frame_area * 0.01 or contour_area > frame_area * 0.25:
+                continue
+
+            # Dopasowujemy najmniejszy obrócony prostokąt do konturu karty.
+            rotated_rect = cv2.minAreaRect(contour)
+            rect_width, rect_height = rotated_rect[1]
+            if rect_width == 0 or rect_height == 0:
+                continue
+
+            # Sprawdzamy proporcje boków - standardowa karta ma stosunek długości do szerokości ok. 1.4.
+            # Pozwala to odrzucić przypadkowe prostokątne śmieci lub złączone pod kątem obiekty.
+            aspect_ratio = max(rect_width, rect_height) / min(rect_width, rect_height)
+            if not (1.25 <= aspect_ratio <= 1.65):
+                continue
+
+            # Pobieramy 4 rogi wykrytej karty, sortujemy je i wymuszamy pion.
+            box_points = cv2.boxPoints(rotated_rect)
+            source_points = self.order_card_corners(box_points)
+
+            # Wyliczamy macierz transformacji perspektywicznej i wycinamy wyprostowaną kartę.
+            transform_matrix = cv2.getPerspectiveTransform(
+                source_points, destination_points
+            )
+            warped_card = cv2.warpPerspective(
+                frame, transform_matrix, (card_width, card_height)
+            )
+            upright_cards.append(warped_card)
+
+        return upright_cards
 
     @classmethod
     def _merge_bboxes(self, bboxes):
