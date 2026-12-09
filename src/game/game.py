@@ -2,7 +2,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 
-CARDS_DICTINARY = {
+CARDS_DICTIONARY = {
     '2': 2,
     '3': 3,
     '4': 4,
@@ -18,11 +18,10 @@ CARDS_DICTINARY = {
     'A': -1,
 }
 
-
 class Card:
     def __init__(self, numeral: str):
         self.numeral = numeral
-        self.value = CARDS_DICTINARY[numeral]
+        self.value = CARDS_DICTIONARY[numeral]
 
 
 def calculate_hand_value(hand: list[Card]) -> int:
@@ -49,9 +48,9 @@ class StartState(State):
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if (
-            current_state.player_hand is not None
-            and current_state.dealer_hand is not None
-            and len(current_state.player_hand) > 0
+            current_state.player_hand
+            and current_state.dealer_hand
+            and any(len(hand) > 0 for hand in current_state.player_hand)
             and len(current_state.dealer_hand) > 0
         ):
             return InitialHandState()
@@ -61,7 +60,7 @@ class StartState(State):
 class InitialHandState(State):
 
     def check_all_conditions(self, current_state: GameState) -> State:
-        if current_state.player_hand is None or current_state.dealer_hand is None:
+        if not current_state.player_hand or not current_state.dealer_hand:
             return StartState()
 
         player_hands = current_state.player_hand
@@ -92,7 +91,7 @@ class InitialHandState(State):
 class NaturalBlackjackState(State):
 
     def check_all_conditions(self, current_state: GameState) -> State:
-        if current_state.player_hand is None or current_state.dealer_hand is None:
+        if not current_state.player_hand or not current_state.dealer_hand:
             return StartState()
 
         dealer_hand = current_state.dealer_hand
@@ -102,7 +101,7 @@ class NaturalBlackjackState(State):
                 print("Remis — oboje mają Natural Blackjack!")
             else:
                 print("Wygrana gracza — Natural Blackjack!")
-            return EndState()
+            return EndState(evaluated=True)
 
         return self
 
@@ -110,7 +109,7 @@ class NaturalBlackjackState(State):
 class PlayerHitState(State):
 
     def check_all_conditions(self, current_state: GameState) -> State:
-        if current_state.player_hand is None or current_state.dealer_hand is None:
+        if not current_state.player_hand or not current_state.dealer_hand:
             return StartState()
 
         hand_value = calculate_hand_value(current_state.player_hand[0])
@@ -118,7 +117,7 @@ class PlayerHitState(State):
         # Fura gracza (> 21) -> natychmiastowy koniec rundy
         if hand_value > 21:
             print(f"Fura gracza ({hand_value} pkt) — wygrana krupiera!")
-            return EndState()
+            return EndState(evaluated=True)
 
         # Krupier odkrył drugą kartę -> gracz zakończył dobieranie
         if len(current_state.dealer_hand) >= 2:
@@ -130,7 +129,7 @@ class PlayerHitState(State):
 class SplitState(State):
 
     def check_all_conditions(self, current_state: GameState) -> State:
-        if current_state.player_hand is None or current_state.dealer_hand is None:
+        if not current_state.player_hand or not current_state.dealer_hand:
             return StartState()
 
         hand_values = [calculate_hand_value(hand) for hand in current_state.player_hand]
@@ -138,7 +137,7 @@ class SplitState(State):
         # Jeśli wszystkie ręce gracza przekroczyły 21 -> koniec bez ruchu krupiera
         if all(val > 21 for val in hand_values):
             print("Fura na obu rękach gracza — wygrana krupiera!")
-            return EndState()
+            return EndState(evaluated=True)
 
         # Krupier odkrył drugą kartę -> przejście do tury krupiera
         if len(current_state.dealer_hand) >= 2:
@@ -150,7 +149,7 @@ class SplitState(State):
 class DealerTurnState(State):
 
     def check_all_conditions(self, current_state: GameState) -> State:
-        if current_state.player_hand is None or current_state.dealer_hand is None:
+        if not current_state.player_hand or not current_state.dealer_hand:
             return StartState()
 
         dealer_value = calculate_hand_value(current_state.dealer_hand)
@@ -158,23 +157,28 @@ class DealerTurnState(State):
         # Krupier dobiera poniżej 17; przy >= 17 (lub furze > 21) kończy ruch
         if dealer_value > 21:
             print(f"Fura krupiera ({dealer_value} pkt)!")
-            return EndState()
+            return EndState(evaluated=False)
 
         if dealer_value >= 17:
             print(f"Krupier zatrzymuje się na {dealer_value} pkt.")
-            return EndState()
+            return EndState(evaluated=False)
 
         return self
 
 
 class EndState(State):
 
-    def __init__(self):
-        self.evaluated = False
+    def __init__(self, evaluated: bool = False):
+        self.evaluated = evaluated
 
     def check_all_conditions(self, current_state: GameState) -> State:
+        no_dealer_cards = not current_state.dealer_hand
+        no_player_cards = not current_state.player_hand or all(
+            len(hand) == 0 for hand in current_state.player_hand
+        )
+
         # Gdy karty znikną ze stołu, wracamy do oczekiwania na nową partię
-        if current_state.player_hand is None and current_state.dealer_hand is None:
+        if no_dealer_cards and no_player_cards:
             return StartState()
 
         if not self.evaluated and current_state.player_hand and current_state.dealer_hand:
@@ -184,7 +188,7 @@ class EndState(State):
         return self
 
     @staticmethod
-    def _evaluate_winner(self, current_state: GameState) -> None:
+    def _evaluate_winner(current_state: GameState) -> None:
         dealer_value = calculate_hand_value(current_state.dealer_hand)
 
         for idx, hand in enumerate(current_state.player_hand, start=1):

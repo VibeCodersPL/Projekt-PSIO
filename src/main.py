@@ -3,8 +3,8 @@ import numpy as np
 from skimage.filters import threshold_otsu
 from skimage.measure import label, regionprops
 from skimage.morphology import closing
-from time import sleep
-
+import time
+from game.game import Game, Card, GameState, calculate_hand_value
 class camera_manager:
     #wrapper do cv2 odpowiedzialny za odbieranie kamery też do usunięcia albo rozbudowania, jeszcze nwm
     def __init__(self, camera_id):
@@ -23,7 +23,6 @@ class camera_manager:
 
     def destroy(self):
         self.cap.release()
-
 
 class window_renderer:
     #wrapper do cv2 pójdzie do usunięcia, albo rozbudowania, jeszcze nwm
@@ -44,20 +43,25 @@ class video_processor:
     def __init__(self):
         pass
 
-    def convert_to_binary(self, frame: np.ndarray):
+    def convert_to_binary(self, frame: np.ndarray, threshold = None):
         temp_frame:np.ndarray
         if frame.ndim == 3:
             temp_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         else:
             temp_frame = frame
             
-        binary = ((temp_frame < threshold_otsu(temp_frame)) * 255).astype(np.uint8)
-        closed_binary = closing(binary)
+        if threshold is None:
+            thresh = max(threshold_otsu(temp_frame),170)
+        else:
+            thresh = threshold
+            
+        binary = ((temp_frame < thresh) * 255).astype(np.uint8)
+        #binary = closing(binary)
         
-        return closed_binary
+        return binary
 
     def get_regions_from_binary(self, binary_frame: np.ndarray):
-        labels = label(binary_frame)
+        labels = label(binary_frame, connectivity=1)
         regions = regionprops(labels)
         return regions
 
@@ -66,20 +70,19 @@ class video_processor:
         resized_region_frame = cv2.resize(
             region_frame,
             (50, 75),
-            interpolation=cv2.INTER_NEAREST,
+            interpolation=cv2.INTER_LINEAR,
         )
         frame_mask = resized_region_frame > 127
         min_error = 1.0
         matched_name = None
         matched_mask = None
 
-        for name, tmpl_mask in templates.items():
+        for name, tmpl_mask in templates.items():            
             error = np.mean(np.logical_xor(frame_mask, tmpl_mask))
             if error < min_error and error <= error_thresh:
                 min_error = error
                 matched_name = name
-                matched_mask = tmpl_mask
-                
+                matched_mask = tmpl_mask                
         return (min_error, matched_name, matched_mask)
         
     def generate_templates(self, name_list):
@@ -187,88 +190,190 @@ class video_processor:
             # jak wyszly minimum 2 grupy to zamieniamy kazda na osobny bbox
             if len(groups) >= 2:
                 split_zones = tuple(self._merge_bboxes(g) for g in groups)
-
+        else:
+            split_zones = (player_zone,)
+        
+        
         return (dealer_zone, (player_zone, split_zones))
 
+class Application:
+    def __init__(self, camera_source, recording_fps_count):
+        self.RECORDING_FPS_COUNT = recording_fps_count
+        self.vid = camera_manager(camera_source)
+        self.video_processor = video_processor()
+        self.CARD_NAMES = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
+        self.open_pair_windows = set()
+        self.templates = self.video_processor.generate_templates(self.CARD_NAMES)
+        self.running = True
+        self.paused = False
+        self.test_frame = None
+        self.test_mode = False
+        self.game = Game()
+        
 
+
+    def apply_test_mode(self, test_frame_name: str = "src/karty_po_splicie.jpg"):
+        img = cv2.imread(filename=test_frame_name)
+        if img is None:
+            raise FileNotFoundError(f"Brak pliku: {test_frame_name}")
+        h, w = img.shape[:2]
+        target_w = 900
+        target_h = int(h * (target_w / w))
+        self.test_frame = cv2.resize(img, (target_w, target_h))
+        self.test_mode = True
+
+    @staticmethod
+    def _crop_with_padding(frame: np.ndarray, zone, pad: int = 8) -> np.ndarray:
+        h, w = frame.shape[:2]
+        min_r, min_c, max_r, max_c = zone
+        r1 = max(0, min_r - pad)
+        c1 = max(0, min_c - pad)
+        r2 = min(h, max_r + pad)
+        c2 = min(w, max_c + pad)
+        return frame[r1:r2, c1:c2]
+
+    def _analyze_zone(self, clean_frame: np.ndarray, zone, window_name: str) -> list[str]:
+        
+        zone_crop = self._crop_with_padding(clean_frame, zone, pad=4)
+        zone_binary = self.video_processor.convert_to_binary(zone_crop)
+        zone_h = zone_binary.shape[0]
+
+
+        debug_vis = cv2.cvtColor(zone_binary, cv2.COLOR_GRAY2BGR)
+
+        regions = self.video_processor.get_regions_from_binary(zone_binary)
+
+        candidate_regions = []
+        for reg in regions:
+            #debug
+            # if reg.centroid[0] < zone_h * 0.35 and 20 < reg.area < 2000:
+            #     r1, c1, r2, c2 = reg.bbox
+            #     err, best_name, _ = self.video_processor.detect_card_in_frame(
+            #         zone_binary[r1:r2, c1:c2], self.templates, 1.0
+            #     )
+            #     print(f"[{window_name}] area={reg.area}, bbox={reg.bbox}, best={best_name} ({err:.2f})")
+
+            if not (35 < reg.area < 600):  # było: 70 < reg.area < 600
+                continue
+            if reg.centroid[0] > zone_h * 0.50:
+                continue
+            r1, c1, r2, c2 = reg.bbox
+            reg_h = r2 - r1
+            reg_w = max(1, c2 - c1)
+            aspect_ratio = reg_h / reg_w
+            if 0.85 <= aspect_ratio <= 2.6:
+                candidate_regions.append(reg)
+
+        candidate_regions.sort(key=lambda r: r.bbox[1])
+        detected_symbols = []
+        for reg in candidate_regions:
+            r1, c1, r2, c2 = reg.bbox
+            region_frame = zone_binary[r1:r2, c1:c2]
+            error, matched_name, matched_mask = self.video_processor.detect_card_in_frame(
+                region_frame, self.templates, 0.25
+            )
+
+            if matched_mask is not None:
+                detected_symbols.append(matched_name)
+                cv2.rectangle(debug_vis, (c1, r1), (c2, r2), (0, 255, 0), 2)
+                cv2.putText(
+                    debug_vis,
+                    f"{matched_name} ({error:.2f})",
+                    (c1, max(12, r1 - 3)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    (0, 255, 255),
+                    1,
+                )
+            else:
+                cv2.rectangle(debug_vis, (c1, r1), (c2, r2), (255, 150, 0), 1)
+
+        cv2.imshow(window_name, debug_vis)
+        return detected_symbols
+
+
+
+
+    def run(self):
+        frame_interval = 1.0 / self.RECORDING_FPS_COUNT
+        last_tick = time.perf_counter() - frame_interval  # wymusza przetworzenie 1. klatki od razu
+
+        try:
+            while self.running:
+                now = time.perf_counter()
+
+                if not self.paused and (now - last_tick) >= frame_interval:
+                    last_tick = now
+
+                    if self.test_mode:
+                        clean_frame = self.test_frame.copy()
+                    else:
+                        try:
+                            clean_frame = self.vid.get_frame()
+                        except RuntimeError:
+                            break
+
+                    display_frame = clean_frame.copy()
+
+                    dealer_zone, (player_zone, split_zones) = self.video_processor.detect_game_zones(
+                        clean_frame, min_card_area=1500, split_gap=40
+                    )
+
+                    current_game_state = GameState()
+
+                    if dealer_zone is not None:
+                        min_row, min_col, max_row, max_col = dealer_zone
+                        cv2.rectangle(display_frame, (min_col, min_row), (max_col, max_row), (0, 0, 255), 2)
+                        dealer_cards = self._analyze_zone(clean_frame, dealer_zone, "Pole Krupiera")
+                        if dealer_cards:
+                            cards = [Card(c) for c in dealer_cards]
+                            total_value_of_cards = calculate_hand_value(cards)
+                            cv2.putText(display_frame, f'wartosc strefy: {total_value_of_cards}', (min_col, max_row), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255,0,0), 1)
+                            current_game_state.dealer_hand = cards
+
+                    if player_zone is not None:
+                        min_row, min_col, max_row, max_col = player_zone
+                        cv2.rectangle(display_frame, (min_col, min_row), (max_col, max_row), (0, 255, 0), 2)
+
+                    if split_zones is not None and player_zone is not None:
+                        current_game_state.player_hand = []
+                        for i, zone in enumerate(split_zones):
+                            (min_row, min_col, max_row, max_col) = zone
+                            cv2.rectangle(display_frame, (min_col, min_row), (max_col, max_row), (255, 0, 0), 2)                            
+                            zone_cards = self._analyze_zone(clean_frame, zone,f'zona {i}')
+                            if zone_cards:
+                                cards = [Card(c) for c in zone_cards]
+                                total_value_of_cards = calculate_hand_value(cards)
+                                cv2.putText(display_frame, f'wartosc strefy: {total_value_of_cards}', (min_col, max_row), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255,0,0), 1)
+                                current_game_state.player_hand.append(cards)
+
+                    print(type(self.game.current_state))
+                    self.game.update(current_game_state)
+                    print(type(self.game.current_state), '\n')
+
+
+
+                    cv2.imshow("main frame", display_frame)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):
+                    self.running = False
+                elif key in (ord("p"), ord("P")):
+                    self.paused = not self.paused
+                    if not self.paused:
+                        last_tick = time.perf_counter() - frame_interval
+
+        finally:
+            cv2.destroyAllWindows()
+            self.vid.destroy()
 
 
 if __name__ == "__main__":
-    RECORDING_FPS_COUNT = 30 # ilość fps na nagraniu
-    wr = window_renderer("player") #renderer obrazu kamery - nagrania, nie zmieni
-    stats_rend = window_renderer("stats") #renderer obrazu testowego
-    vid = camera_manager('src/bj_vid.webm') # video - obierane nagranie, albo obraz z kamery
-    processor = video_processor() # przetwarzarka obrazu
-    cards_names = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
-    templates = processor.generate_templates(cards_names) #otwarcie plików z src/normalized_cards i umieszczenie ich w tablicy - jako szablony do rozpoznawania kart
-    open_pair_windows = set() # zbiór wszystkich nazw okienek - bedzie potrzebny do wykrywania które trzeba zamknąć, bo znikły pary
-    running = False
-    input_frame = cv2.imread(filename='src/karty_po_splicie.jpg')
-    input_frame = cv2.resize(input_frame, (400,600))
-
-    while True:
-        if running:
-            src_frame = vid.get_frame # jeżeli działa to pobiera klastkle - przyciskiem p można sobie zastopować program
-        else:
-            src_frame = input_frame.copy()
-            
-        dealer_zone, (player_zone, split_zones) = processor.detect_game_zones(
-            src_frame, min_card_area=1500, split_gap=40
-        )
-
-        # podgląd wykrytych stref 
-        if dealer_zone is not None:
-            r1, c1, r2, c2 = dealer_zone
-            cv2.rectangle(src_frame, (c1, r1), (c2, r2), (0, 0, 255), 2)  # czerwony - krupier
-
-        if player_zone is not None:
-            r1, c1, r2, c2 = player_zone
-            cv2.rectangle(src_frame, (c1, r1), (c2, r2), (0, 255, 0), 2)  # zielony - gracz
-
-        if split_zones is not None:
-            for r1, c1, r2, c2 in split_zones:
-                cv2.rectangle(src_frame, (c1, r1), (c2, r2), (255, 0, 0), 2)  # niebieski - split
-            
-        binary_frame = processor.convert_to_binary(src_frame) # przerobienie na obraz binarny - czarno biały
-        regions = processor.get_regions_from_binary(binary_frame) #robi regiony z obrazu który mu damy - można cały ekran, można tylko dany fragment - przyjmuje obraz czarno biały
-        filtered_regions = [reg for reg in regions if 80 < reg.area < 300] # wybranie tylko regionów które mnie interesowały - znacznikow kart - po powierzchni
-
-
-
-        current_pair_windows = set() # zbiór nazw okienek obecnych par
-        match_idx = 0
+    app = Application("src/bj_vid.webm", 10)
     
     
-        for reg in filtered_regions: # dla każdego z filtrowanych regionów
-            min_row, min_col, max_row, max_col = reg.bbox
-            region_frame = binary_frame[min_row:max_row, min_col:max_col] #wycięcie regionu z obrazka
-            error, matched_name, matched_mask = processor.detect_card_in_frame(region_frame,templates, 0.20) #detekcja karty z danego regionu podajemy wycięty region, zbiór szablonów i maksymalny bład jaki może być 0 - obrazy identyczne 1- obrazy całkowicie przeciwne
-            #jeżeli znalazł jakąś karte w danym regionie
-            if matched_mask is not None:
-                pair_window_name, pair_image = processor.generate_matched_pair_window(
-                    region_frame, matched_mask, matched_name, error, match_idx
-                ) # wygenerowanie pokazującego obszar rzeczywisty i templatke obok siebie - do sprawdzania, czy dopbrze wykrywa
-                cv2.imshow(pair_window_name, pair_image) # wyświetlenie okna
-                current_pair_windows.add(pair_window_name) # dodanie nazwy okienka do zbioru obecnych nazw okienek nazw okienek
-                match_idx += 1
-
-
-
-        #niszczenie okienek z parami które już nie istnieją
-        for stale_win in open_pair_windows - current_pair_windows:
-            cv2.destroyWindow(stale_win)
-        open_pair_windows = current_pair_windows #przypisanie wszystkie okienka otwarde <- obecnie otwarte, bo zamknęliśmy stare okienka
-
-        sleep(1 / RECORDING_FPS_COUNT) #delay - ilość klatek na sekunde - tak pi razy oko
-        key = wr.render_window(src_frame) # generowanie kolorowego okeinka z całą planszą
-        stats_rend.render_window(binary_frame) # generowanie czarno białego okienka - ja sobie dawał tutaj to co akurat testuje, zeby widzieć
+    app.apply_test_mode("src/karty_po_splicie.jpg")
+    
+    
+    
+    app.run()
         
-        
-        if key in (ord('p'), ord('P')):
-            running = not running # przycisk P stopuje ekran
-        
-        if key in (ord("q"), ord("Q"), 27):
-            break # q zamyka program
-
-    wr.destroy_windows()
-    vid.destroy()
