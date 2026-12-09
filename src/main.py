@@ -37,7 +37,6 @@ class window_renderer:
     def destroy_windows(self):
         cv2.destroyAllWindows()
 
-
 class video_processor:
     #przetwarzarka obrazu 
     def __init__(self):
@@ -65,25 +64,65 @@ class video_processor:
         regions = regionprops(labels)
         return regions
 
-    def detect_card_in_frame(self, region_frame, templates:dict, error_thresh):
-        #TODO: = wykrywanie 10
-        resized_region_frame = cv2.resize(
-            region_frame,
-            (50, 75),
-            interpolation=cv2.INTER_LINEAR,
-        )
-        frame_mask = resized_region_frame > 127
-        min_error = 1.0
-        matched_name = None
-        matched_mask = None
+    def detect_card_in_frame(self, card_frame: np.ndarray, templates: dict, error_thresh: float):
+        # TODO: wykrywanie 10
+        card_h, card_w = card_frame.shape[:2]
+        card_area = card_h * card_w
 
-        for name, tmpl_mask in templates.items():            
-            error = np.mean(np.logical_xor(frame_mask, tmpl_mask))
-            if error < min_error and error <= error_thresh:
-                min_error = error
-                matched_name = name
-                matched_mask = tmpl_mask                
-        return (min_error, matched_name, matched_mask)
+        regions = self.get_regions_from_binary(card_frame)
+
+        candidate_regions = []
+        for reg in regions:
+            if not (card_area * 0.001 < reg.area < card_area * 0.04):
+                continue
+            # Szukamy wyłącznie w lewej górnej części wyprostowanej karty
+            if reg.centroid[0] > card_h * 0.45 or reg.centroid[1] > card_w * 0.40:
+                continue
+
+            r1, c1, r2, c2 = reg.bbox
+            if r1 == 0 or c1 == 0:
+                continue
+
+            reg_h = r2 - r1
+            reg_w = max(1, c2 - c1)
+            aspect_ratio = reg_h / reg_w
+            if 0.85 <= aspect_ratio <= 2.6:
+                candidate_regions.append(reg)
+
+        # Sortujemy od góry do dołu — wartość karty leży wyżej niż symbol koloru
+        candidate_regions.sort(key=lambda r: r.bbox[0])
+
+        best_error = 1.0
+        for reg in candidate_regions:
+            r1, c1, r2, c2 = reg.bbox
+            region_frame = card_frame[r1:r2, c1:c2]
+
+            resized_region_frame = cv2.resize(
+                region_frame,
+                (50, 75),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            frame_mask = resized_region_frame > 127
+
+            min_error = 1.0
+            matched_name = None
+            matched_mask = None
+
+            for name, tmpl_mask in templates.items():
+                error = np.mean(np.logical_xor(frame_mask, tmpl_mask))
+                if error < min_error:
+                    min_error = error
+                    if error <= error_thresh:
+                        matched_name = name
+                        matched_mask = tmpl_mask
+
+            if min_error < best_error:
+                best_error = min_error
+
+            if matched_mask is not None:
+                return (min_error, matched_name, matched_mask)
+
+        return (best_error, None, None)
         
     def generate_templates(self, name_list):
         templates = {}
@@ -128,6 +167,134 @@ class video_processor:
             pair_window_name = f"para_{match_idx}"
             return (pair_window_name, connected_image)
 
+    def order_card_corners(self, points: np.ndarray) -> np.ndarray:
+        """
+        Porządkuje 4 wierzchołki prostokąta karty w stałej kolejności:
+        [lewy-górny, prawy-górny, prawy-dolny, lewy-dolny]
+        oraz wymusza pionową orientację (portret).
+
+        Argumenty:
+            points: Tablica numpy o kształcie (4, 2) zawierająca współrzędne (x, y) rogów karty.
+
+        Zwraca:
+            Uporządkowaną tablicę numpy (4, 2) typu float32 gotową do transformacji perspektywicznej.
+        """
+        ordered = np.zeros((4, 2), dtype=np.float32)
+
+        # Lewy-górny róg ma najmniejszą sumę współrzędnych (x + y),
+        # a prawy-dolny róg ma największą sumę (x + y).
+        coordinate_sums = points.sum(axis=1)
+        ordered[0] = points[np.argmin(coordinate_sums)]
+        ordered[2] = points[np.argmax(coordinate_sums)]
+
+        # Prawy-górny róg ma najmniejszą różnicę (y - x),
+        # a lewy-dolny róg ma największą różnicę (y - x).
+        coordinate_diffs = np.diff(points, axis=1)
+        ordered[1] = points[np.argmin(coordinate_diffs)]
+        ordered[3] = points[np.argmax(coordinate_diffs)]
+
+        # Obliczamy szerokość (górna krawędź) i wysokość (lewa krawędź) wykrytej karty.
+        top_width = np.linalg.norm(ordered[1] - ordered[0])
+        left_height = np.linalg.norm(ordered[3] - ordered[0])
+
+        # Jeśli karta leży poziomo (szerokość > wysokość), przesuwamy cyklicznie listę rogów o 1 miejsce.
+        # Dzięki temu warpPerspective obróci kartę o 90 stopni i ustawi ją pionowo.
+        if top_width > left_height:
+            ordered = np.roll(ordered, 1, axis=0)
+
+        return ordered
+
+    def extract_upright_cards(
+            self, frame: np.ndarray, card_width: int = 200, card_height: int = 300
+    ) -> list[np.ndarray]:
+        """
+        Wykrywa wszystkie karty na klatce obrazu, rozdziela karty leżące blisko siebie,
+        prostuje każdą z nich do pionowego prostokąta i zwraca jako obraz binarny
+        (255 = symbole/cyfry, 0 = tło karty), gotowy do rozpoznawania.
+        """
+        # 1. Konwersja do skali szarości i lekkie rozmycie w celu redukcji szumu i drobnych wzorów tła.
+        gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        blurred_frame = cv2.GaussianBlur(gray_frame, (5, 5), 0)
+
+        # 2. Globalne progowanie Otsu oddziela jasne karty (białe) od ciemniejszego tła (czarne).
+        _, otsu_binary = cv2.threshold(
+            blurred_frame, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+
+        # 3. Operacja Black-Hat wykrywa wąskie ciemne szczeliny między kartami stykającymi się bokami.
+        # Jeśli bardzo bliskie karty nadal się sklejają, można zmniejszyć próg z 20 na np. 15.
+        seam_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+        blackhat = cv2.morphologyEx(blurred_frame, cv2.MORPH_BLACKHAT, seam_kernel)
+        _, dark_seams = cv2.threshold(blackhat, 20, 255, cv2.THRESH_BINARY)
+
+        # Wycinamy wykryte ciemne szczeliny z maski kart, aby sąsiednie karty nie zlewały się w jeden obiekt.
+        cards_without_seams = cv2.bitwise_and(
+            otsu_binary, cv2.bitwise_not(dark_seams)
+        )
+
+
+        separated_binary = cards_without_seams
+        # 4. Otwarcie morfologiczne (erozja -> dylatacja) poszerza przerwy między kartami i usuwa drobny szum.
+        # open_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+        # separated_binary = cv2.morphologyEx(
+        #     cards_without_seams, cv2.MORPH_OPEN, open_kernel
+        # )
+        
+        
+
+        # 5. Szukamy wyłącznie zewnętrznych konturów (symbole wewnątrz kart są ignorowane).
+        contours, _ = cv2.findContours(
+            separated_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+
+        # Docelowe współrzędne narożników dla wyprostowanej, pionowej karty.
+        destination_points = np.array(
+            [
+                [0, 0],
+                [card_width - 1, 0],
+                [card_width - 1, card_height - 1],
+                [0, card_height - 1],
+            ],
+            dtype=np.float32,
+        )
+
+        frame_area = frame.shape[0] * frame.shape[1]
+        upright_cards = []
+
+        for contour in contours:
+            # Odrzucamy obiekty zbyt małe (szum tła) oraz zbyt duże (np. cały stół).
+            contour_area = cv2.contourArea(contour)
+            if contour_area < frame_area * 0.01 or contour_area > frame_area * 0.25:
+                continue
+
+            # Dopasowujemy najmniejszy obrócony prostokąt do konturu karty.
+            rotated_rect = cv2.minAreaRect(contour)
+            rect_width, rect_height = rotated_rect[1]
+            if rect_width == 0 or rect_height == 0:
+                continue
+
+            # Sprawdzamy proporcje boków - standardowa karta ma stosunek długości do szerokości ok. 1.4.
+            # Pozwala to odrzucić przypadkowe prostokątne śmieci lub złączone pod kątem obiekty.
+            aspect_ratio = max(rect_width, rect_height) / min(rect_width, rect_height)
+            if not (1.25 <= aspect_ratio <= 1.65):
+                continue
+
+            # Pobieramy 4 rogi wykrytej karty, sortujemy je i wymuszamy pion.
+            box_points = cv2.boxPoints(rotated_rect)
+            source_points = self.order_card_corners(box_points)
+
+            # Prostujemy kartę w skali szarości i binaryzujemy przez convert_to_binary
+            # (symbole = 255, tło karty = 0 — dokładnie tak jak w szablonach).
+            transform_matrix = cv2.getPerspectiveTransform(
+                source_points, destination_points
+            )
+            warped_gray = cv2.warpPerspective(
+                gray_frame, transform_matrix, (card_width, card_height)
+            )
+            warped_binary = self.convert_to_binary(warped_gray)
+            upright_cards.append(warped_binary)
+
+        return upright_cards
 
     @classmethod
     def _merge_bboxes(self, bboxes):
@@ -217,7 +384,7 @@ class Application:
         if img is None:
             raise FileNotFoundError(f"Brak pliku: {test_frame_name}")
         h, w = img.shape[:2]
-        target_w = 900
+        target_w = 800
         target_h = int(h * (target_w / w))
         self.test_frame = cv2.resize(img, (target_w, target_h))
         self.test_mode = True
@@ -232,75 +399,13 @@ class Application:
         c2 = min(w, max_c + pad)
         return frame[r1:r2, c1:c2]
 
-    def _analyze_zone(self, clean_frame: np.ndarray, zone, window_name: str) -> list[str]:
-        
-        zone_crop = self._crop_with_padding(clean_frame, zone, pad=4)
-        zone_binary = self.video_processor.convert_to_binary(zone_crop)
-        zone_h = zone_binary.shape[0]
-
-
-        debug_vis = cv2.cvtColor(zone_binary, cv2.COLOR_GRAY2BGR)
-
-        regions = self.video_processor.get_regions_from_binary(zone_binary)
-
-        candidate_regions = []
-        for reg in regions:
-            #debug
-            # if reg.centroid[0] < zone_h * 0.35 and 20 < reg.area < 2000:
-            #     r1, c1, r2, c2 = reg.bbox
-            #     err, best_name, _ = self.video_processor.detect_card_in_frame(
-            #         zone_binary[r1:r2, c1:c2], self.templates, 1.0
-            #     )
-            #     print(f"[{window_name}] area={reg.area}, bbox={reg.bbox}, best={best_name} ({err:.2f})")
-
-            if not (35 < reg.area < 600):  # było: 70 < reg.area < 600
-                continue
-            if reg.centroid[0] > zone_h * 0.50:
-                continue
-            r1, c1, r2, c2 = reg.bbox
-            reg_h = r2 - r1
-            reg_w = max(1, c2 - c1)
-            aspect_ratio = reg_h / reg_w
-            if 0.85 <= aspect_ratio <= 2.6:
-                candidate_regions.append(reg)
-
-        candidate_regions.sort(key=lambda r: r.bbox[1])
-        detected_symbols = []
-        for reg in candidate_regions:
-            r1, c1, r2, c2 = reg.bbox
-            region_frame = zone_binary[r1:r2, c1:c2]
-            error, matched_name, matched_mask = self.video_processor.detect_card_in_frame(
-                region_frame, self.templates, 0.25
-            )
-
-            if matched_mask is not None:
-                detected_symbols.append(matched_name)
-                cv2.rectangle(debug_vis, (c1, r1), (c2, r2), (0, 255, 0), 2)
-                cv2.putText(
-                    debug_vis,
-                    f"{matched_name} ({error:.2f})",
-                    (c1, max(12, r1 - 3)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45,
-                    (0, 255, 255),
-                    1,
-                )
-            else:
-                cv2.rectangle(debug_vis, (c1, r1), (c2, r2), (255, 150, 0), 1)
-
-        cv2.imshow(window_name, debug_vis)
-        return detected_symbols
-
-
-
-
     def run(self):
         frame_interval = 1.0 / self.RECORDING_FPS_COUNT
-        last_tick = time.perf_counter() - frame_interval  # wymusza przetworzenie 1. klatki od razu
+        last_tick = time.time() - frame_interval
 
         try:
             while self.running:
-                now = time.perf_counter()
+                now = time.time()
 
                 if not self.paused and (now - last_tick) >= frame_interval:
                     last_tick = now
@@ -314,54 +419,81 @@ class Application:
                             break
 
                     display_frame = clean_frame.copy()
-
                     dealer_zone, (player_zone, split_zones) = self.video_processor.detect_game_zones(
                         clean_frame, min_card_area=1500, split_gap=40
                     )
-
                     current_game_state = GameState()
 
+                    # 1. Krupier
                     if dealer_zone is not None:
-                        min_row, min_col, max_row, max_col = dealer_zone
-                        cv2.rectangle(display_frame, (min_col, min_row), (max_col, max_row), (0, 0, 255), 2)
-                        dealer_cards = self._analyze_zone(clean_frame, dealer_zone, "Pole Krupiera")
+                        r_min, c_min, r_max, c_max = dealer_zone
+                        cv2.rectangle(display_frame, (c_min, r_min), (c_max, r_max), (0, 0, 255), 2)
+
+                        crop = self._crop_with_padding(clean_frame, dealer_zone, pad=8)
+                        crop[cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) < 185] = 0
+                        crop = cv2.copyMakeBorder(crop, 150, 150, 150, 150, cv2.BORDER_CONSTANT)
+                        
+                        upright_cards = self.video_processor.extract_upright_cards(crop)
+                        
+                        cv2.imshow(f'karta krupie' ,crop)
+                        dealer_cards = []
+                        for idx, card in enumerate(upright_cards):
+                            cv2.imshow(f'karta krupier wyprostowan {idx}' ,card)
+                            min_error, matched_name, matched_mask = self.video_processor.detect_card_in_frame(card,self.templates,0.3)
+                            if matched_mask is not None:
+                                dealer_cards.append(matched_name)
+
                         if dealer_cards:
                             cards = [Card(c) for c in dealer_cards]
-                            total_value_of_cards = calculate_hand_value(cards)
-                            cv2.putText(display_frame, f'wartosc strefy: {total_value_of_cards}', (min_col, max_row), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255,0,0), 1)
                             current_game_state.dealer_hand = cards
-
-                    if player_zone is not None:
-                        min_row, min_col, max_row, max_col = player_zone
-                        cv2.rectangle(display_frame, (min_col, min_row), (max_col, max_row), (0, 255, 0), 2)
-
+                            cards_value = calculate_hand_value(current_game_state.dealer_hand)
+                            cv2.putText(display_frame, f'Wartosc kart krupiera: {cards_value}', (c_min, r_max), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255,0,0),1)
+                            print(dealer_cards)
+                    
+                    # 2. Gracz
                     if split_zones is not None and player_zone is not None:
                         current_game_state.player_hand = []
                         for i, zone in enumerate(split_zones):
-                            (min_row, min_col, max_row, max_col) = zone
-                            cv2.rectangle(display_frame, (min_col, min_row), (max_col, max_row), (255, 0, 0), 2)                            
-                            zone_cards = self._analyze_zone(clean_frame, zone,f'zona {i}')
-                            if zone_cards:
-                                cards = [Card(c) for c in zone_cards]
-                                total_value_of_cards = calculate_hand_value(cards)
-                                cv2.putText(display_frame, f'wartosc strefy: {total_value_of_cards}', (min_col, max_row), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255,0,0), 1)
+                            if zone is None:
+                                continue
+                            r_min, c_min, r_max, c_max = zone
+                            cv2.rectangle(display_frame, (c_min, r_min), (c_max, r_max), (255, 0, 0), 2)
+
+                            crop = self._crop_with_padding(clean_frame, zone, pad=8)
+                            crop[cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) < 185] = 0
+                            crop = cv2.copyMakeBorder(crop, 150, 150, 150, 150, cv2.BORDER_CONSTANT)
+
+                            upright_cards = self.video_processor.extract_upright_cards(crop)
+
+                            cv2.imshow(f'karta gracz {i}', crop)
+                            hand_cards = []
+                            for idx, card in enumerate(upright_cards):
+                                cv2.imshow(f'karta gracz {i} wyprostowana {idx}', card)
+                                min_error, matched_name, matched_mask = self.video_processor.detect_card_in_frame(card, self.templates, 0.3)
+                                if matched_mask is not None:
+                                    hand_cards.append(matched_name)
+
+                            if hand_cards:
+                                cards = [Card(c) for c in hand_cards]
                                 current_game_state.player_hand.append(cards)
+                                cards_value = calculate_hand_value(cards)
+                                
+                                cv2.putText(display_frame, f'Wartosc kart: {cards_value}', (c_min, r_max), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255,0,0),1)
+                                
+                                print(f'Gracz {i}:', hand_cards)
 
-                    print(type(self.game.current_state))
+
+
                     self.game.update(current_game_state)
-                    print(type(self.game.current_state), '\n')
-
-
-
                     cv2.imshow("main frame", display_frame)
+
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), ord("Q"), 27):
                     self.running = False
                 elif key in (ord("p"), ord("P")):
                     self.paused = not self.paused
                     if not self.paused:
-                        last_tick = time.perf_counter() - frame_interval
-
+                        last_tick = time.time() - frame_interval
         finally:
             cv2.destroyAllWindows()
             self.vid.destroy()
