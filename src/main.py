@@ -1,37 +1,36 @@
 import cv2
 import numpy as np
-from skimage.feature import match_template 
 from skimage.filters import threshold_otsu
-from skimage.io import imread
-from skimage.segmentation import clear_border
 from skimage.measure import label, regionprops
-from skimage.morphology import closing, disk
-from time import sleep
-
+from skimage.morphology import closing
+import time
+from game.game import Game, Card, GameState, calculate_hand_value
 class camera_manager:
+    #wrapper do cv2 odpowiedzialny za odbieranie kamery też do usunięcia albo rozbudowania, jeszcze nwm
     def __init__(self, camera_id):
         self.cap = cv2.VideoCapture(camera_id)
         if not self.cap.isOpened():
             raise RuntimeError("nie udało się otworzyć kamery")
 
-    def get_frame(self, horizontal_flip:bool = False):
+    def get_frame(self, horizontal_flip: bool = False):
+        #biedze następną klatke i odwraca jeżeli trzeba
         ret, frame = self.cap.read()
-        if horizontal_flip:
-            frame = cv2.flip(frame, 1)
-        
         if not ret:
             raise RuntimeError("nie można odebrać frame z kamery")
+        if horizontal_flip:
+            frame = cv2.flip(frame, 1)
         return frame
 
     def destroy(self):
         self.cap.release()
 
-
 class window_renderer:
+    #wrapper do cv2 pójdzie do usunięcia, albo rozbudowania, jeszcze nwm
     def __init__(self, window_name: str = "jan"):
         self.window_name = window_name
-    
+
     def render_window(self, frame):
+        #wyświetla okienko o zadanej nazwie i pobiera przycisk
         cv2.imshow(self.window_name, frame)
         return cv2.waitKey(1) & 0xFF
 
@@ -39,34 +38,342 @@ class window_renderer:
         cv2.destroyAllWindows()
 
 
+class video_processor:
+    #przetwarzarka obrazu 
+    def __init__(self):
+        pass
+
+    def convert_to_binary(self, frame: np.ndarray, threshold = None):
+        temp_frame:np.ndarray
+        if frame.ndim == 3:
+            temp_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        else:
+            temp_frame = frame
+            
+        if threshold is None:
+            thresh = max(threshold_otsu(temp_frame),170)
+        else:
+            thresh = threshold
+            
+        binary = ((temp_frame < thresh) * 255).astype(np.uint8)
+        #binary = closing(binary)
+        
+        return binary
+
+    def get_regions_from_binary(self, binary_frame: np.ndarray):
+        labels = label(binary_frame, connectivity=1)
+        regions = regionprops(labels)
+        return regions
+
+    def detect_card_in_frame(self, region_frame, templates:dict, error_thresh):
+        #TODO: = wykrywanie 10
+        resized_region_frame = cv2.resize(
+            region_frame,
+            (50, 75),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        frame_mask = resized_region_frame > 127
+        min_error = 1.0
+        matched_name = None
+        matched_mask = None
+
+        for name, tmpl_mask in templates.items():            
+            error = np.mean(np.logical_xor(frame_mask, tmpl_mask))
+            if error < min_error and error <= error_thresh:
+                min_error = error
+                matched_name = name
+                matched_mask = tmpl_mask                
+        return (min_error, matched_name, matched_mask)
+        
+    def generate_templates(self, name_list):
+        templates = {}
+        for let in name_list:
+            img = cv2.imread(f"src/normalized_cards/{let}.png", flags=cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                raise FileNotFoundError(f"Missing template: src/normalized_cards/{let}.png")
+            img_resized = cv2.resize(img, (50, 75), interpolation=cv2.INTER_NEAREST)
+            templates[let] = img_resized > 127
+        return templates
+
+    def generate_matched_pair_window(
+            self,
+            mini_bbox_frame: np.ndarray,
+            matched_mask: np.ndarray,
+            matched_name: str,
+            error: float,
+            match_idx: int,
+        ) -> str:
+            tmpl_img = (matched_mask * 255).astype(np.uint8)
+            template_h, template_w = tmpl_img.shape
+
+            connected_image = np.zeros((template_h+35, template_w*2+25), dtype=np.uint8)
+            # connected_image[5 : 5 + template_h, 5 : 5 + template_w] = mini_bbox_frame -- zakomentowane bo mi nie działa :(
+
+            bbox_h, bbox_w = mini_bbox_frame.shape[:2]
+            connected_image[5 : 5 + bbox_h, 5 : 5 + bbox_w] = mini_bbox_frame # dodalam nowe zeby mi dzialalo - prawdopodobnie bedzie do wywalenia
+
+            offset_w = template_w + 15
+            connected_image[5 : 5 + template_h, offset_w : offset_w + template_w] = tmpl_img
+
+            cv2.putText(
+                connected_image,
+                f"{matched_name} ({error:.2f})",
+                (5, 95),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                255,
+                1,
+            )
+
+            pair_window_name = f"para_{match_idx}"
+            return (pair_window_name, connected_image)
+
+
+    @classmethod
+    def _merge_bboxes(self, bboxes):
+        # laczenie bboxow w liste
+        if not bboxes:
+            return None
+        min_r = min(b[0] for b in bboxes)
+        min_c = min(b[1] for b in bboxes)
+        max_r = max(b[2] for b in bboxes)
+        max_c = max(b[3] for b in bboxes)
+        return (min_r, min_c, max_r, max_c)
+
+    def detect_game_zones(self, frame: np.ndarray, min_card_area: int = 1500, split_gap: int = 40):
+        # Zwraca (pole_krupier, (pole_gracz, pola_split))
+        # pole_krupier, pole_gracz, pole_split to bboxy, jesli ktores pole zostanie niewykryte do bedzie None
+        
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        h, w = gray.shape
+
+        #jasne karty na ciemnym tle - odwrotnosc convert_to_binary
+        thresh = max(threshold_otsu(gray), 185)
+        cards_mask = ((gray > thresh) * 255).astype(np.uint8)
+        cards_mask = closing(cards_mask)
+
+        cards_mask[int(h * 0.72):, :] = 0
+        cards_mask[:int(h * 0.12), :int(w * 0.20)] = 0
+        cards_mask[:int(h * 0.12), int(w * 0.80):] = 0
+
+        regions = self.get_regions_from_binary(cards_mask)
+        card_regions = [reg for reg in regions if reg.area >= min_card_area] # odfiltrowanie szumu i malych obiektow po powierzchni
+
+        mid_y = frame.shape[0] // 2 # gora krupier, dol gracz
+        dealer_bboxes = []
+        player_bboxes = []
+
+        # podzial wykrytych kart na strone krupiera i gracza po srodku Y
+        for reg in card_regions:
+            if reg.centroid[0] < mid_y:
+                dealer_bboxes.append(reg.bbox)
+            else:
+                player_bboxes.append(reg.bbox)
+
+        # polaczenie wszystkich kart danej strony w jedno duze pole
+        dealer_zone = self._merge_bboxes(dealer_bboxes)
+        player_zone = self._merge_bboxes(player_bboxes)
+
+        # split u gracza
+        split_zones = None
+        if len(player_bboxes) >= 2:
+            player_bboxes.sort(key=lambda b: b[1])
+            groups = [[player_bboxes[0]]] # pierwsza karta zaczyna pierwsza grupe
+
+            for bbox in player_bboxes[1:]:
+                current_group_max_col = max(b[3] for b in groups[-1])
+                if bbox[1] - current_group_max_col > split_gap:
+                    groups.append([bbox])  # duża przerwa -> jest split
+                else:
+                    groups[-1].append(bbox)
+
+            # jak wyszly minimum 2 grupy to zamieniamy kazda na osobny bbox
+            if len(groups) >= 2:
+                split_zones = tuple(self._merge_bboxes(g) for g in groups)
+        else:
+            split_zones = (player_zone,)
+        
+        
+        return (dealer_zone, (player_zone, split_zones))
+
+class Application:
+    def __init__(self, camera_source, recording_fps_count):
+        self.RECORDING_FPS_COUNT = recording_fps_count
+        self.vid = camera_manager(camera_source)
+        self.video_processor = video_processor()
+        self.CARD_NAMES = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
+        self.open_pair_windows = set()
+        self.templates = self.video_processor.generate_templates(self.CARD_NAMES)
+        self.running = True
+        self.paused = False
+        self.test_frame = None
+        self.test_mode = False
+        self.game = Game()
+        
+
+
+    def apply_test_mode(self, test_frame_name: str = "src/karty_po_splicie.jpg"):
+        img = cv2.imread(filename=test_frame_name)
+        if img is None:
+            raise FileNotFoundError(f"Brak pliku: {test_frame_name}")
+        h, w = img.shape[:2]
+        target_w = 900
+        target_h = int(h * (target_w / w))
+        self.test_frame = cv2.resize(img, (target_w, target_h))
+        self.test_mode = True
+
+    @staticmethod
+    def _crop_with_padding(frame: np.ndarray, zone, pad: int = 8) -> np.ndarray:
+        h, w = frame.shape[:2]
+        min_r, min_c, max_r, max_c = zone
+        r1 = max(0, min_r - pad)
+        c1 = max(0, min_c - pad)
+        r2 = min(h, max_r + pad)
+        c2 = min(w, max_c + pad)
+        return frame[r1:r2, c1:c2]
+
+    def _analyze_zone(self, clean_frame: np.ndarray, zone, window_name: str) -> list[str]:
+        
+        zone_crop = self._crop_with_padding(clean_frame, zone, pad=4)
+        zone_binary = self.video_processor.convert_to_binary(zone_crop)
+        zone_h = zone_binary.shape[0]
+
+
+        debug_vis = cv2.cvtColor(zone_binary, cv2.COLOR_GRAY2BGR)
+
+        regions = self.video_processor.get_regions_from_binary(zone_binary)
+
+        candidate_regions = []
+        for reg in regions:
+            #debug
+            # if reg.centroid[0] < zone_h * 0.35 and 20 < reg.area < 2000:
+            #     r1, c1, r2, c2 = reg.bbox
+            #     err, best_name, _ = self.video_processor.detect_card_in_frame(
+            #         zone_binary[r1:r2, c1:c2], self.templates, 1.0
+            #     )
+            #     print(f"[{window_name}] area={reg.area}, bbox={reg.bbox}, best={best_name} ({err:.2f})")
+
+            if not (35 < reg.area < 600):  # było: 70 < reg.area < 600
+                continue
+            if reg.centroid[0] > zone_h * 0.50:
+                continue
+            r1, c1, r2, c2 = reg.bbox
+            reg_h = r2 - r1
+            reg_w = max(1, c2 - c1)
+            aspect_ratio = reg_h / reg_w
+            if 0.85 <= aspect_ratio <= 2.6:
+                candidate_regions.append(reg)
+
+        candidate_regions.sort(key=lambda r: r.bbox[1])
+        detected_symbols = []
+        for reg in candidate_regions:
+            r1, c1, r2, c2 = reg.bbox
+            region_frame = zone_binary[r1:r2, c1:c2]
+            error, matched_name, matched_mask = self.video_processor.detect_card_in_frame(
+                region_frame, self.templates, 0.25
+            )
+
+            if matched_mask is not None:
+                detected_symbols.append(matched_name)
+                cv2.rectangle(debug_vis, (c1, r1), (c2, r2), (0, 255, 0), 2)
+                cv2.putText(
+                    debug_vis,
+                    f"{matched_name} ({error:.2f})",
+                    (c1, max(12, r1 - 3)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    (0, 255, 255),
+                    1,
+                )
+            else:
+                cv2.rectangle(debug_vis, (c1, r1), (c2, r2), (255, 150, 0), 1)
+
+        cv2.imshow(window_name, debug_vis)
+        return detected_symbols
+
+
+
+
+    def run(self):
+        frame_interval = 1.0 / self.RECORDING_FPS_COUNT
+        last_tick = time.perf_counter() - frame_interval  # wymusza przetworzenie 1. klatki od razu
+
+        try:
+            while self.running:
+                now = time.perf_counter()
+
+                if not self.paused and (now - last_tick) >= frame_interval:
+                    last_tick = now
+
+                    if self.test_mode:
+                        clean_frame = self.test_frame.copy()
+                    else:
+                        try:
+                            clean_frame = self.vid.get_frame()
+                        except RuntimeError:
+                            break
+
+                    display_frame = clean_frame.copy()
+
+                    dealer_zone, (player_zone, split_zones) = self.video_processor.detect_game_zones(
+                        clean_frame, min_card_area=1500, split_gap=40
+                    )
+
+                    current_game_state = GameState()
+
+                    if dealer_zone is not None:
+                        min_row, min_col, max_row, max_col = dealer_zone
+                        cv2.rectangle(display_frame, (min_col, min_row), (max_col, max_row), (0, 0, 255), 2)
+                        dealer_cards = self._analyze_zone(clean_frame, dealer_zone, "Pole Krupiera")
+                        if dealer_cards:
+                            cards = [Card(c) for c in dealer_cards]
+                            total_value_of_cards = calculate_hand_value(cards)
+                            cv2.putText(display_frame, f'wartosc strefy: {total_value_of_cards}', (min_col, max_row), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255,0,0), 1)
+                            current_game_state.dealer_hand = cards
+
+                    if player_zone is not None:
+                        min_row, min_col, max_row, max_col = player_zone
+                        cv2.rectangle(display_frame, (min_col, min_row), (max_col, max_row), (0, 255, 0), 2)
+
+                    if split_zones is not None and player_zone is not None:
+                        current_game_state.player_hand = []
+                        for i, zone in enumerate(split_zones):
+                            (min_row, min_col, max_row, max_col) = zone
+                            cv2.rectangle(display_frame, (min_col, min_row), (max_col, max_row), (255, 0, 0), 2)                            
+                            zone_cards = self._analyze_zone(clean_frame, zone,f'zona {i}')
+                            if zone_cards:
+                                cards = [Card(c) for c in zone_cards]
+                                total_value_of_cards = calculate_hand_value(cards)
+                                cv2.putText(display_frame, f'wartosc strefy: {total_value_of_cards}', (min_col, max_row), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255,0,0), 1)
+                                current_game_state.player_hand.append(cards)
+
+                    print(type(self.game.current_state))
+                    self.game.update(current_game_state)
+                    print(type(self.game.current_state), '\n')
+
+
+
+                    cv2.imshow("main frame", display_frame)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):
+                    self.running = False
+                elif key in (ord("p"), ord("P")):
+                    self.paused = not self.paused
+                    if not self.paused:
+                        last_tick = time.perf_counter() - frame_interval
+
+        finally:
+            cv2.destroyAllWindows()
+            self.vid.destroy()
 
 
 if __name__ == "__main__":
-    cm = camera_manager("src/bj_vid.webm")
-    wr = window_renderer()
-    while True:
-        frame = cm.get_frame()
-        frame = cv2.rectangle(frame, (75,265), (300,400), color=(0,0,255))
-        
-        players_cards_frame = frame[265:400,75:300]
-        players_cards_frame = cv2.cvtColor(players_cards_frame, cv2.COLOR_BGR2GRAY)
-        players_cards_frame = ((players_cards_frame < threshold_otsu(players_cards_frame)) * 255).astype(np.uint8)        
-        players_cards_frame = closing(players_cards_frame)
+    app = Application("src/bj_vid.webm", 10)
     
-        
-        
-        lbl = label(players_cards_frame)
-        regions = regionprops(lbl)
-        for reg in regions:
-            print(reg)
-        
-        sleep(1/30)
-        key = wr.render_window(players_cards_frame)
-        if key in (ord('q'), ord('Q'), 27):
-            break
-        
-        
-        
-    cm.destroy()    
-    wr.destroy_windows()
     
+    app.apply_test_mode("src/karty_po_splicie.jpg")
+    
+    
+    
+    app.run()
+        
