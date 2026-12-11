@@ -17,25 +17,20 @@ class camera_manager:
         ret, frame = self.cap.read()
         if not ret:
             raise RuntimeError("nie można odebrać frame z kamery")
+        
+        h, w = frame.shape[:2]
+        target_h = 800
+        target_w = int(w * (target_h / h))
+        
+        frame = cv2.resize(frame, (target_w, target_h))
+        
         if horizontal_flip:
             frame = cv2.flip(frame, 1)
+            
         return frame
 
     def destroy(self):
         self.cap.release()
-
-class window_renderer:
-    #wrapper do cv2 pójdzie do usunięcia, albo rozbudowania, jeszcze nwm
-    def __init__(self, window_name: str = "jan"):
-        self.window_name = window_name
-
-    def render_window(self, frame):
-        #wyświetla okienko o zadanej nazwie i pobiera przycisk
-        cv2.imshow(self.window_name, frame)
-        return cv2.waitKey(1) & 0xFF
-
-    def destroy_windows(self):
-        cv2.destroyAllWindows()
 
 class video_processor:
     #przetwarzarka obrazu 
@@ -319,7 +314,7 @@ class video_processor:
         cards_mask = ((gray > thresh) * 255).astype(np.uint8)
         cards_mask = closing(cards_mask)
 
-        cards_mask[int(h * 0.72):, :] = 0
+        cards_mask[int(h * 0.90):, :] = 0
         cards_mask[:int(h * 0.12), :int(w * 0.20)] = 0
         cards_mask[:int(h * 0.12), int(w * 0.80):] = 0
 
@@ -343,7 +338,7 @@ class video_processor:
 
         # split u gracza
         split_zones = None
-        if len(player_bboxes) >= 2:
+        if player_bboxes:
             player_bboxes.sort(key=lambda b: b[1])
             groups = [[player_bboxes[0]]] # pierwsza karta zaczyna pierwsza grupe
 
@@ -354,11 +349,7 @@ class video_processor:
                 else:
                     groups[-1].append(bbox)
 
-            # jak wyszly minimum 2 grupy to zamieniamy kazda na osobny bbox
-            if len(groups) >= 2:
-                split_zones = tuple(self._merge_bboxes(g) for g in groups)
-        else:
-            split_zones = (player_zone,)
+            split_zones = tuple(self._merge_bboxes(g) for g in groups)
         
         
         return (dealer_zone, (player_zone, split_zones))
@@ -379,13 +370,13 @@ class Application:
         
 
 
-    def apply_test_mode(self, test_frame_name: str = "src/karty_po_splicie.jpg"):
+    def apply_test_mode(self, test_frame_name: str = "src/videos-photos/karty_po_splicie.jpg"):
         img = cv2.imread(filename=test_frame_name)
         if img is None:
             raise FileNotFoundError(f"Brak pliku: {test_frame_name}")
         h, w = img.shape[:2]
-        target_w = 800
-        target_h = int(h * (target_w / w))
+        target_h = 800
+        target_w = int(w * (target_h / h))
         self.test_frame = cv2.resize(img, (target_w, target_h))
         self.test_mode = True
 
@@ -500,10 +491,9 @@ class Application:
 
 
 if __name__ == "__main__":
-    app = Application("src/bj_vid.webm", 10)
+    app = Application("src/videos-photos/vid_split_sbj.mp4", 60)
     
-    
-    app.apply_test_mode("src/karty_po_splicie.jpg")
+    #app.apply_test_mode("src/videos-photos/karty32.jpg")
     
     
     
