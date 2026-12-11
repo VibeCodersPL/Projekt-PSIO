@@ -1,7 +1,6 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 
-
 CARDS_DICTIONARY = {
     '2': 2,
     '3': 3,
@@ -17,6 +16,7 @@ CARDS_DICTIONARY = {
     'K': 10,
     'A': -1,
 }
+
 
 class Card:
     def __init__(self, numeral: str):
@@ -38,13 +38,21 @@ def calculate_hand_value(hand: list[Card]) -> int:
 
 
 class State(ABC):
+    display_name: str = ""
+    transition_message: str = ""
 
     @abstractmethod
     def check_all_conditions(self, current_state: GameState) -> State:
         pass
 
+    @abstractmethod
+    def get_available_moves(self, current_state: GameState) -> list[str]:
+        pass
+
 
 class StartState(State):
+    display_name = "START (Oczekiwanie na rozdanie)"
+    transition_message = "Nowa partia: poloz karty gracza i krupiera na stole."
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if (
@@ -56,8 +64,16 @@ class StartState(State):
             return InitialHandState()
         return self
 
+    def get_available_moves(self, current_state: GameState) -> list[str]:
+        return [
+            "Status: Oczekiwanie na rozpoczecie partii.",
+            "Akcja: Rozdaj karty graczowi i krupierowi.",
+        ]
+
 
 class InitialHandState(State):
+    display_name = "ROZDANIE POCZATKOWE (Ruch gracza)"
+    transition_message = "Karty rozdane! Ruch gracza: wybierz HIT, STAND, DOUBLE lub SPLIT."
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if not current_state.player_hand or not current_state.dealer_hand:
@@ -87,8 +103,28 @@ class InitialHandState(State):
 
         return self
 
+    def get_available_moves(self, current_state: GameState) -> list[str]:
+        dealer_hand = current_state.dealer_hand or []
+        player_hands = current_state.player_hand or []
+
+        lines = [
+            "Ruch gracza (wybierz jedna z opcji):",
+            " - HIT: dobierz kolejna karte",
+            " - STAND: pas (odkryj 2. karte krupiera)",
+        ]
+        if player_hands and len(player_hands[0]) == 2:
+            c1, c2 = player_hands[0][0], player_hands[0][1]
+            lines.append(" - DOUBLE DOWN: podwoj stawke + 1 karta")
+            if c1.numeral == c2.numeral or c1.value == c2.value:
+                lines.append(" - SPLIT: rozdziel pare na 2 rece")
+        if len(dealer_hand) == 1 and dealer_hand[0].numeral == "A":
+            lines.append(" - INSURANCE: ubezpieczenie (As krupiera)")
+        return lines
+
 
 class NaturalBlackjackState(State):
+    display_name = "NATURAL BLACKJACK (21 pkt)"
+    transition_message = "Natural Blackjack (21)! Odkryj 2. karte krupiera."
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if not current_state.player_hand or not current_state.dealer_hand:
@@ -98,15 +134,25 @@ class NaturalBlackjackState(State):
         # Czekamy, aż krupier odkryje 2. kartę, żeby wykluczyć remis przy jego Blackjacku
         if len(dealer_hand) >= 2:
             if len(dealer_hand) == 2 and calculate_hand_value(dealer_hand) == 21:
-                print("Remis — oboje mają Natural Blackjack!")
+                msg = "Remis - oboje maja Natural Blackjack!"
             else:
-                print("Wygrana gracza — Natural Blackjack!")
-            return EndState(evaluated=True)
+                msg = "Wygrana gracza - Natural Blackjack!"
+            print(msg)
+            return EndState(evaluated=True, result_lines=[msg])
 
         return self
 
+    def get_available_moves(self, current_state: GameState) -> list[str]:
+        return [
+            "Masz Natural Blackjack (21 pkt)!",
+            "Oczekiwanie na ruch krupiera:",
+            " - Odkryj 2. karte krupiera (sprawdzenie remisu).",
+        ]
+
 
 class PlayerHitState(State):
+    display_name = "DOBIERANIE KART (Ruch gracza)"
+    transition_message = "Dobrano karte! Gracz decyduje: HIT (kolejna) lub STAND (pas)."
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if not current_state.player_hand or not current_state.dealer_hand:
@@ -116,8 +162,9 @@ class PlayerHitState(State):
 
         # Fura gracza (> 21) -> natychmiastowy koniec rundy
         if hand_value > 21:
-            print(f"Fura gracza ({hand_value} pkt) — wygrana krupiera!")
-            return EndState(evaluated=True)
+            msg = f"Fura gracza ({hand_value} pkt) - wygrana krupiera!"
+            print(msg)
+            return EndState(evaluated=True, result_lines=[msg])
 
         # Krupier odkrył drugą kartę -> gracz zakończył dobieranie
         if len(current_state.dealer_hand) >= 2:
@@ -125,8 +172,27 @@ class PlayerHitState(State):
 
         return self
 
+    def get_available_moves(self, current_state: GameState) -> list[str]:
+        player_hands = current_state.player_hand or []
+        if player_hands:
+            val = calculate_hand_value(player_hands[0])
+            if val > 21:
+                return [f"FURA GRACZA ({val} pkt) - przegrana."]
+            if val == 21:
+                return [
+                    "Osiagnieto 21 pkt!",
+                    " - STAND: zakoncz i odkryj karte krupiera",
+                ]
+        return [
+            "Ruch gracza:",
+            " - HIT: dobierz kolejna karte",
+            " - STAND: pas (odkryj 2. karte krupiera)",
+        ]
+
 
 class SplitState(State):
+    display_name = "SPLIT (Rozgrywanie 2 rak)"
+    transition_message = "Wykryto SPLIT! Rozegraj obie rece (HIT / STAND)."
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if not current_state.player_hand or not current_state.dealer_hand:
@@ -136,8 +202,9 @@ class SplitState(State):
 
         # Jeśli wszystkie ręce gracza przekroczyły 21 -> koniec bez ruchu krupiera
         if all(val > 21 for val in hand_values):
-            print("Fura na obu rękach gracza — wygrana krupiera!")
-            return EndState(evaluated=True)
+            msg = "Fura na obu rekach gracza - wygrana krupiera!"
+            print(msg)
+            return EndState(evaluated=True, result_lines=[msg])
 
         # Krupier odkrył drugą kartę -> przejście do tury krupiera
         if len(current_state.dealer_hand) >= 2:
@@ -145,8 +212,17 @@ class SplitState(State):
 
         return self
 
+    def get_available_moves(self, current_state: GameState) -> list[str]:
+        return [
+            "Ruch gracza (tryb SPLIT):",
+            " - HIT: dobierz karte do wybranej reki",
+            " - STAND: zakoncz i odkryj 2. karte krupiera",
+        ]
+
 
 class DealerTurnState(State):
+    display_name = "TURA KRUPIERA (Oczekiwanie)"
+    transition_message = "Gracz zakonczyl ruch. Teraz tura krupiera (dobiera do 17 pkt)."
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if not current_state.player_hand or not current_state.dealer_hand:
@@ -165,11 +241,23 @@ class DealerTurnState(State):
 
         return self
 
+    def get_available_moves(self, current_state: GameState) -> list[str]:
+        dealer_hand = current_state.dealer_hand or []
+        dealer_val = calculate_hand_value(dealer_hand) if dealer_hand else 0
+        return [
+            "OCZEKIWANIE NA RUCH KRUPIERA:",
+            f" - Krupier ma obecnie {dealer_val} pkt.",
+            " - Krupier musi dobierac karty do min. 17 pkt.",
+        ]
+
 
 class EndState(State):
+    display_name = "KONIEC RUNDY (Podsumowanie)"
+    transition_message = "Koniec rundy! Sprawdz wynik i zbierz karty ze stolu."
 
-    def __init__(self, evaluated: bool = False):
+    def __init__(self, evaluated: bool = False, result_lines: list[str] | None = None):
         self.evaluated = evaluated
+        self.result_lines: list[str] = result_lines or []
 
     def check_all_conditions(self, current_state: GameState) -> State:
         no_dealer_cards = not current_state.dealer_hand
@@ -182,47 +270,86 @@ class EndState(State):
             return StartState()
 
         if not self.evaluated and current_state.player_hand and current_state.dealer_hand:
-            self._evaluate_winner(current_state)
+            self.result_lines = self._evaluate_winner(current_state)
             self.evaluated = True
 
         return self
 
+    def get_available_moves(self, current_state: GameState) -> list[str]:
+        if not self.evaluated and current_state.player_hand and current_state.dealer_hand:
+            self.result_lines = self._evaluate_winner(current_state)
+            self.evaluated = True
+
+        lines = ["KONIEC RUNDY - WYNIK:"]
+        for res in self.result_lines:
+            lines.append(f" - {res}")
+        lines.append("Co zrobic: Zbierz karty ze stolu (nowa gra).")
+        return lines
+
     @staticmethod
-    def _evaluate_winner(current_state: GameState) -> None:
+    def _evaluate_winner(current_state: GameState) -> list[str]:
         dealer_value = calculate_hand_value(current_state.dealer_hand)
+        results = []
 
         for idx, hand in enumerate(current_state.player_hand, start=1):
             player_value = calculate_hand_value(hand)
-            prefix = f"Ręka {idx} ({player_value} vs {dealer_value}):"
+            prefix = f"Reka {idx} ({player_value} vs {dealer_value}):"
 
             if player_value > 21:
-                print(f"{prefix} Wygrana krupiera (fura gracza)")
+                line = f"{prefix} Wygrana krupiera (fura gracza)"
             elif dealer_value > 21:
-                print(f"{prefix} Wygrana gracza (fura krupiera)")
+                line = f"{prefix} Wygrana gracza (fura krupiera)"
             elif player_value > dealer_value:
-                print(f"{prefix} Wygrana gracza")
+                line = f"{prefix} Wygrana gracza"
             elif player_value < dealer_value:
-                print(f"{prefix} Wygrana krupiera")
+                line = f"{prefix} Wygrana krupiera"
             else:
-                print(f"{prefix} Remis")
+                line = f"{prefix} Remis"
+
+            print(line)
+            results.append(line)
+
+        return results
 
 
 class GameState:
-
     def __init__(self):
         self.dealer_hand: list[Card] | None = None
         self.player_hand: list[list[Card]] | None = None
 
 
 class Game:
-
-    def __init__(self):
+    def __init__(self, stability_frames: int = 8):
         self.current_state: State = StartState()
+        self.stable_game_state: GameState = GameState()
         self.prev_game_state: GameState = GameState()
+        self.stability_frames: int = stability_frames
+        self._candidate_sig: tuple | None = None
+        self._candidate_count: int = 0
+
+    @staticmethod
+    def _build_signature(game_state: GameState) -> tuple:
+        dealer_sig = tuple(c.numeral for c in (game_state.dealer_hand or []))
+        player_sig = tuple(
+            tuple(c.numeral for c in hand)
+            for hand in (game_state.player_hand or [])
+        )
+        return (dealer_sig, player_sig)
 
     def update(self, new_game_state: GameState) -> None:
-        self.current_state = self.current_state.check_all_conditions(new_game_state)
-        self.prev_game_state = new_game_state
+        sig = self._build_signature(new_game_state)
+
+        if sig == self._candidate_sig:
+            self._candidate_count += 1
+        else:
+            self._candidate_sig = sig
+            self._candidate_count = 1
+
+        # Akceptujemy stan stołu dopiero po N identycznych klatkach z rzędu
+        if self._candidate_count >= self.stability_frames:
+            self.prev_game_state = self.stable_game_state
+            self.stable_game_state = new_game_state
+            self.current_state = self.current_state.check_all_conditions(self.stable_game_state)
 
 
 if __name__ == '__main__':
@@ -233,7 +360,7 @@ if __name__ == '__main__':
     game_state.dealer_hand = dealer_cards
     game_state.player_hand = player_cards
 
-    game = Game()
+    game = Game(stability_frames=1)
     for _ in range(5):
         print("Aktualny stan:", type(game.current_state).__name__)
         game.update(game_state)
