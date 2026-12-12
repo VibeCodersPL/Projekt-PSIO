@@ -5,51 +5,27 @@ import cv2
 import numpy as np
 import time
 
+
 class Application:
     def __init__(self, camera_source, recording_fps_count):
         self.RECORDING_FPS_COUNT = recording_fps_count
         self.vid = CameraManager(camera_source)
-        self.video_processor = VideoProcessor()
         self.CARD_NAMES = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
-        self.active_card_windows = set()
-        self.templates = self.video_processor.generate_templates(self.CARD_NAMES)
+        self.templates = VideoProcessor.generate_templates(self.CARD_NAMES)
+        self.DISPLAY_HEIGHT = 800
+        self.debug_window_open = False
         self.running = True
         self.paused = False
         self.test_frame = None
         self.test_mode = False
-        self.game = Game(stability_frames=8)
+        self.game = Game(stability_frames=20)
 
     def apply_test_mode(self, test_frame_name: str = "src/videos-photos/karty_po_splicie.jpg"):
         img = cv2.imread(filename=test_frame_name)
         if img is None:
             raise FileNotFoundError(f"Brak pliku: {test_frame_name}")
-        h, w = img.shape[:2]
-        target_h = 800
-        target_w = int(w * (target_h / h))
-        self.test_frame = cv2.resize(img, (target_w, target_h))
+        self.test_frame = img
         self.test_mode = True
-
-    @staticmethod
-    def _crop_with_padding(frame: np.ndarray, zone, pad: int = 8) -> np.ndarray:
-        h, w = frame.shape[:2]
-        min_r, min_c, max_r, max_c = zone
-        r1 = max(0, min_r - pad)
-        c1 = max(0, min_c - pad)
-        r2 = min(h, max_r + pad)
-        c2 = min(w, max_c + pad)
-        return frame[r1:r2, c1:c2]
-
-    def _show_card_window(self, window_name: str, image: np.ndarray, current_windows: set[str]):
-        cv2.imshow(window_name, image)
-        current_windows.add(window_name)
-
-    def _close_stale_windows(self, current_windows: set[str]):
-        for window_name in self.active_card_windows - current_windows:
-            try:
-                cv2.destroyWindow(window_name)
-            except cv2.error:
-                pass
-        self.active_card_windows = current_windows
 
     @staticmethod
     def _wrap_text(text: str, max_chars: int = 48) -> list[str]:
@@ -171,6 +147,59 @@ class Application:
 
         return np.hstack([left_frame, panel])
 
+    def _process_hand_zone(
+        self,
+        clean_frame: np.ndarray,
+        display_frame: np.ndarray,
+        zone: tuple[int, int, int, int] | None,
+        rect_color: str,
+        label_prefix: str,
+    ) -> tuple[list[Card], list[np.ndarray]]:
+        """Przetwarza pojedynczą strefę ręki (krupiera lub gracza), rysuje oznaczenia i zwraca wykryte karty oraz podglądy."""
+        if zone is None:
+            return [], []
+
+        r_min, c_min, r_max, c_max = zone
+        VideoProcessor.draw_predefined_rectangle(display_frame, zone, rect_color)
+
+        crop = VideoProcessor.crop_with_bbox(clean_frame, zone)
+        upright_cards = VideoProcessor.extract_upright_cards(crop)
+
+        matched_names = []
+        zone_views = []
+        for card in upright_cards:
+            min_error, matched_name, matched_mask, detected_glyph = (
+                VideoProcessor.detect_card_in_frame(card, self.templates, 0.3)
+            )
+            card_view = VideoProcessor.build_card_with_match_view(
+                card, detected_glyph, matched_mask, matched_name, min_error
+            )
+            zone_views.append(card_view)
+            if matched_mask is not None:
+                matched_names.append(matched_name)
+
+        if not matched_names:
+            return [], zone_views
+
+        cards = [Card(c) for c in matched_names]
+        cards_value = calculate_hand_value(cards)
+
+        scale_ratio = display_frame.shape[0] / self.DISPLAY_HEIGHT
+        font_scale = 0.45 * scale_ratio
+        font_thickness = max(1, round(scale_ratio))
+
+        cv2.putText(
+            display_frame,
+            f"{label_prefix}: {cards_value}",
+            (c_min, r_max),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale,
+            (255, 0, 0),
+            font_thickness,
+        )
+
+        return cards, zone_views
+
     def run(self):
         frame_interval = 1.0 / self.RECORDING_FPS_COUNT
         last_tick = time.time() - frame_interval
@@ -181,7 +210,7 @@ class Application:
 
                 if not self.paused and (now - last_tick) >= frame_interval:
                     last_tick = now
-                    current_windows = set()
+                    debug_views = []
 
                     if self.test_mode:
                         clean_frame = self.test_frame.copy()
@@ -192,96 +221,40 @@ class Application:
                             break
 
                     display_frame = clean_frame.copy()
-                    dealer_zone, (player_zone, split_zones) = self.video_processor.detect_game_zones(
-                        clean_frame, min_card_area=1500, split_gap=40
+
+                    binary_mask = VideoProcessor.convert_to_binary(
+                        clean_frame, thresholding=True, max_threshold=170
+                    )
+                    dealer_zone, player_zone, split_zones = VideoProcessor.detect_game_zones(
+                        binary_mask, min_card_area=1500, split_gap=40
                     )
                     current_game_state = GameState()
 
                     # 1. Krupier
-                    if dealer_zone is not None:
-                        r_min, c_min, r_max, c_max = dealer_zone
-                        cv2.rectangle(display_frame, (c_min, r_min), (c_max, r_max), (0, 0, 255), 2)
-
-                        crop = self._crop_with_padding(clean_frame, dealer_zone, pad=8)
-                        crop[cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) < 185] = 0
-                        crop = cv2.copyMakeBorder(crop, 150, 150, 150, 150, cv2.BORDER_CONSTANT)
-
-                        upright_cards = self.video_processor.extract_upright_cards(crop)
-
-                        self._show_card_window("karta krupie", crop, current_windows)
-                        dealer_cards = []
-                        for idx, card in enumerate(upright_cards):
-                            min_error, matched_name, matched_mask, detected_glyph = (
-                                self.video_processor.detect_card_in_frame(card, self.templates, 0.3)
-                            )
-                            card_view = self.video_processor.build_card_with_match_view(
-                                card, detected_glyph, matched_mask, matched_name, min_error
-                            )
-                            self._show_card_window(
-                                f"karta krupier wyprostowan {idx}", card_view, current_windows
-                            )
-                            if matched_mask is not None:
-                                dealer_cards.append(matched_name)
-
-                        if dealer_cards:
-                            cards = [Card(c) for c in dealer_cards]
-                            current_game_state.dealer_hand = cards
-                            cards_value = calculate_hand_value(current_game_state.dealer_hand)
-                            cv2.putText(
-                                display_frame,
-                                f"Wartosc kart krupiera: {cards_value}",
-                                (c_min, r_max),
-                                cv2.FONT_HERSHEY_SIMPLEX,
-                                0.45,
-                                (255, 0, 0),
-                                1,
-                            )
+                    dealer_cards, dealer_views = self._process_hand_zone(
+                        clean_frame, display_frame, dealer_zone, "B", "Wartosc kart krupiera"
+                    )
+                    debug_views.extend(dealer_views)
+                    if dealer_cards:
+                        current_game_state.dealer_hand = dealer_cards
 
                     # 2. Gracz
-                    if split_zones is not None and player_zone is not None:
+                    if split_zones is not None:
                         current_game_state.player_hand = []
-                        for i, zone in enumerate(split_zones):
-                            if zone is None:
-                                continue
-                            r_min, c_min, r_max, c_max = zone
-                            cv2.rectangle(display_frame, (c_min, r_min), (c_max, r_max), (255, 0, 0), 2)
-
-                            crop = self._crop_with_padding(clean_frame, zone, pad=8)
-                            crop[cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) < 185] = 0
-                            crop = cv2.copyMakeBorder(crop, 150, 150, 150, 150, cv2.BORDER_CONSTANT)
-
-                            upright_cards = self.video_processor.extract_upright_cards(crop)
-
-                            self._show_card_window(f"karta gracz {i}", crop, current_windows)
-                            hand_cards = []
-                            for idx, card in enumerate(upright_cards):
-                                min_error, matched_name, matched_mask, detected_glyph = (
-                                    self.video_processor.detect_card_in_frame(card, self.templates, 0.3)
-                                )
-                                card_view = self.video_processor.build_card_with_match_view(
-                                    card, detected_glyph, matched_mask, matched_name, min_error
-                                )
-                                self._show_card_window(
-                                    f"karta gracz {i} wyprostowana {idx}", card_view, current_windows
-                                )
-                                if matched_mask is not None:
-                                    hand_cards.append(matched_name)
-
+                        for zone in split_zones:
+                            hand_cards, hand_views = self._process_hand_zone(
+                                clean_frame, display_frame, zone, "G", "Wartosc kart"
+                            )
+                            debug_views.extend(hand_views)
                             if hand_cards:
-                                cards = [Card(c) for c in hand_cards]
-                                current_game_state.player_hand.append(cards)
-                                cards_value = calculate_hand_value(cards)
-                                cv2.putText(
-                                    display_frame,
-                                    f"Wartosc kart: {cards_value}",
-                                    (c_min, r_max),
-                                    cv2.FONT_HERSHEY_SIMPLEX,
-                                    0.45,
-                                    (255, 0, 0),
-                                    1,
-                                )
+                                current_game_state.player_hand.append(hand_cards)
 
-                    self._close_stale_windows(current_windows)
+                    if debug_views:
+                        cv2.imshow("podglad kart", np.hstack(debug_views))
+                        self.debug_window_open = True
+                    elif self.debug_window_open:
+                        cv2.destroyWindow("podglad kart")
+                        self.debug_window_open = False
 
                     prev_state = self.game.current_state
                     self.game.update(current_game_state)
@@ -292,7 +265,11 @@ class Application:
                             f"[ZMIANA STANU] {type(prev_state).__name__} -> {type(new_state).__name__}: {new_state.transition_message}"
                         )
 
-                    combined_frame = self._build_combined_ui(display_frame, self.game.stable_game_state)
+                    orig_h, orig_w = display_frame.shape[:2]
+                    target_w = int(orig_w * (self.DISPLAY_HEIGHT / orig_h))
+                    resized_display = cv2.resize(display_frame, (target_w, self.DISPLAY_HEIGHT))
+
+                    combined_frame = self._build_combined_ui(resized_display, self.game.stable_game_state)
                     cv2.imshow("main frame", combined_frame)
 
                 key = cv2.waitKey(1) & 0xFF

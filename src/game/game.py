@@ -1,5 +1,6 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
+from collections import deque, Counter
 
 CARDS_DICTIONARY = {
     '2': 2,
@@ -319,38 +320,42 @@ class GameState:
 
 
 class Game:
-    def __init__(self, stability_frames: int = 8):
+    def __init__(self, stability_frames: int = 6):
         self.current_state: State = StartState()
         self.stable_game_state: GameState = GameState()
         self.prev_game_state: GameState = GameState()
         self.stability_frames: int = stability_frames
-        self._candidate_sig: tuple | None = None
-        self._candidate_count: int = 0
+        self._history: deque[tuple] = deque(maxlen=stability_frames)
+        self._state_by_sig: dict[tuple, GameState] = {}
 
     @staticmethod
     def _build_signature(game_state: GameState) -> tuple:
-        dealer_sig = tuple(c.numeral for c in (game_state.dealer_hand or []))
+        dealer_sig = tuple(sorted(c.numeral for c in (game_state.dealer_hand or [])))
         player_sig = tuple(
-            tuple(c.numeral for c in hand)
-            for hand in (game_state.player_hand or [])
+            sorted(
+                tuple(sorted(c.numeral for c in hand))
+                for hand in (game_state.player_hand or [])
+            )
         )
         return (dealer_sig, player_sig)
 
     def update(self, new_game_state: GameState) -> None:
         sig = self._build_signature(new_game_state)
+        self._history.append(sig)
+        self._state_by_sig[sig] = new_game_state
 
-        if sig == self._candidate_sig:
-            self._candidate_count += 1
-        else:
-            self._candidate_sig = sig
-            self._candidate_count = 1
+        active_sigs = set(self._history)
+        for old_sig in list(self._state_by_sig):
+            if old_sig not in active_sigs:
+                del self._state_by_sig[old_sig]
 
-        # Akceptujemy stan stołu dopiero po N identycznych klatkach z rzędu
-        if self._candidate_count >= self.stability_frames:
+        most_common_sig, count = Counter(self._history).most_common(1)[0]
+        required_votes = max(1, self.stability_frames // 2)
+
+        if count >= required_votes:
             self.prev_game_state = self.stable_game_state
-            self.stable_game_state = new_game_state
+            self.stable_game_state = self._state_by_sig[most_common_sig]
             self.current_state = self.current_state.check_all_conditions(self.stable_game_state)
-
 
 if __name__ == '__main__':
     player_cards = [[Card('2'), Card('3'), Card('4')], [Card('A'), Card('Q'), Card('J')]]
