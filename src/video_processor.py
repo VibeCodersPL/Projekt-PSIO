@@ -11,11 +11,13 @@ class VideoProcessor:
     @classmethod
     def generate_templates(cls, name_list):
         templates = {}
+        templates_shape = (300,550)
+        templates['shape'] = (300,550)
         for let in name_list:
             img = cv2.imread(f"src/normalized_cards/{let}.png", flags=cv2.IMREAD_GRAYSCALE)
             if img is None:
                 raise FileNotFoundError(f"Missing template: src/normalized_cards/{let}.png")
-            img_resized = cv2.resize(img, (50, 75), interpolation=cv2.INTER_NEAREST)
+            img_resized = cv2.resize(img, templates_shape, interpolation=cv2.INTER_NEAREST)
             templates[let] = img_resized > 127
         return templates
 
@@ -94,9 +96,10 @@ class VideoProcessor:
                     break
 
             # 3. Dopasowujemy TYLKO najwyższy znak — nigdy nie spadamy na symbol koloru pod nim
+            templates_shape = templates.get('shape')
             region_frame = img[r1:r2, c1:c2]
             resized_region_frame = cv2.resize(
-                region_frame, (50, 75), interpolation=cv2.INTER_LINEAR
+                region_frame, templates_shape, interpolation=cv2.INTER_LINEAR
             )
             frame_mask = resized_region_frame > 127
 
@@ -105,6 +108,8 @@ class VideoProcessor:
             matched_mask = None
 
             for name, tmpl_mask in templates.items():
+                if name == 'shape':
+                    continue
                 error = float(np.mean(np.logical_xor(frame_mask, tmpl_mask)))
                 if error < min_error:
                     min_error = error

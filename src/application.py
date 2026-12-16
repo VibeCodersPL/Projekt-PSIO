@@ -216,7 +216,7 @@ class Application:
                         clean_frame = self.test_frame.copy()
                     else:
                         try:
-                            clean_frame = self.vid.get_frame()
+                            clean_frame = self.vid.get_frame(desire_heigth=1200)
                         except RuntimeError:
                             break
 
@@ -225,6 +225,7 @@ class Application:
                     binary_mask = VideoProcessor.convert_to_binary(
                         clean_frame, thresholding=True, max_threshold=170
                     )
+                    print(binary_mask.shape)
                     dealer_zone, player_zone, split_zones = VideoProcessor.detect_game_zones(
                         binary_mask, min_card_area=1500, split_gap=40
                     )

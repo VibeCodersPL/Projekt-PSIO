@@ -8,14 +8,14 @@ class CameraManager:
         if not self.cap.isOpened():
             raise RuntimeError("nie udało się otworzyć kamery")
 
-    def get_frame(self, horizontal_flip: bool = False):
+    def get_frame(self,desire_heigth = 1600, horizontal_flip: bool = False):
         # biedze następną klatke i odwraca jeżeli trzeba
         ret, frame = self.cap.read()
         if not ret:
             raise RuntimeError("nie można odebrać frame z kamery")
 
         h, w = frame.shape[:2]
-        target_h = 800
+        target_h = desire_heigth
         target_w = int(w * (target_h / h))
 
         frame = cv2.resize(frame, (target_w, target_h))
