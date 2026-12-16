@@ -41,6 +41,7 @@ def calculate_hand_value(hand: list[Card]) -> int:
 class State(ABC):
     display_name: str = ""
     transition_message: str = ""
+    allows_board_clear: bool = False
 
     @abstractmethod
     def check_all_conditions(self, current_state: GameState) -> State:
@@ -54,6 +55,7 @@ class State(ABC):
 class StartState(State):
     display_name = "START (Oczekiwanie na rozdanie)"
     transition_message = "Nowa partia: poloz karty gracza i krupiera na stole."
+    allows_board_clear = True
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if (
@@ -75,10 +77,11 @@ class StartState(State):
 class InitialHandState(State):
     display_name = "ROZDANIE POCZATKOWE (Ruch gracza)"
     transition_message = "Karty rozdane! Ruch gracza: wybierz HIT, STAND, DOUBLE lub SPLIT."
+    allows_board_clear = False
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if not current_state.player_hand or not current_state.dealer_hand:
-            return StartState()
+            return self
 
         player_hands = current_state.player_hand
         dealer_hand = current_state.dealer_hand
@@ -126,10 +129,11 @@ class InitialHandState(State):
 class NaturalBlackjackState(State):
     display_name = "NATURAL BLACKJACK (21 pkt)"
     transition_message = "Natural Blackjack (21)! Odkryj 2. karte krupiera."
+    allows_board_clear = False
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if not current_state.player_hand or not current_state.dealer_hand:
-            return StartState()
+            return self
 
         dealer_hand = current_state.dealer_hand
         # Czekamy, aż krupier odkryje 2. kartę, żeby wykluczyć remis przy jego Blackjacku
@@ -154,10 +158,11 @@ class NaturalBlackjackState(State):
 class PlayerHitState(State):
     display_name = "DOBIERANIE KART (Ruch gracza)"
     transition_message = "Dobrano karte! Gracz decyduje: HIT (kolejna) lub STAND (pas)."
+    allows_board_clear = False
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if not current_state.player_hand or not current_state.dealer_hand:
-            return StartState()
+            return self
 
         hand_value = calculate_hand_value(current_state.player_hand[0])
 
@@ -194,10 +199,11 @@ class PlayerHitState(State):
 class SplitState(State):
     display_name = "SPLIT (Rozgrywanie 2 rak)"
     transition_message = "Wykryto SPLIT! Rozegraj obie rece (HIT / STAND)."
+    allows_board_clear = False
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if not current_state.player_hand or not current_state.dealer_hand:
-            return StartState()
+            return self
 
         hand_values = [calculate_hand_value(hand) for hand in current_state.player_hand]
 
@@ -224,10 +230,11 @@ class SplitState(State):
 class DealerTurnState(State):
     display_name = "TURA KRUPIERA (Oczekiwanie)"
     transition_message = "Gracz zakonczyl ruch. Teraz tura krupiera (dobiera do 17 pkt)."
+    allows_board_clear = False
 
     def check_all_conditions(self, current_state: GameState) -> State:
         if not current_state.player_hand or not current_state.dealer_hand:
-            return StartState()
+            return self
 
         dealer_value = calculate_hand_value(current_state.dealer_hand)
 
@@ -255,6 +262,7 @@ class DealerTurnState(State):
 class EndState(State):
     display_name = "KONIEC RUNDY (Podsumowanie)"
     transition_message = "Koniec rundy! Sprawdz wynik i zbierz karty ze stolu."
+    allows_board_clear = True
 
     def __init__(self, evaluated: bool = False, result_lines: list[str] | None = None):
         self.evaluated = evaluated
@@ -324,9 +332,17 @@ class Game:
         self.current_state: State = StartState()
         self.stable_game_state: GameState = GameState()
         self.prev_game_state: GameState = GameState()
+        self.last_known_player_hand: list[list[Card]] | None = None
         self.stability_frames: int = stability_frames
         self._history: deque[tuple] = deque(maxlen=stability_frames)
         self._state_by_sig: dict[tuple, GameState] = {}
+
+    @staticmethod
+    def _has_player_cards(game_state: GameState) -> bool:
+        return bool(
+            game_state.player_hand
+            and any(len(hand) > 0 for hand in game_state.player_hand)
+        )
 
     @staticmethod
     def _build_signature(game_state: GameState) -> tuple:
@@ -340,9 +356,21 @@ class Game:
         return (dealer_sig, player_sig)
 
     def update(self, new_game_state: GameState) -> None:
-        sig = self._build_signature(new_game_state)
+        effective_state = new_game_state
+
+        # Jeśli obecny stan nie przewiduje wyczyszczenia planszy, podtrzymujemy ostatnią znaną rękę gracza
+        if (
+            not self.current_state.allows_board_clear
+            and not self._has_player_cards(new_game_state)
+            and self.last_known_player_hand
+        ):
+            effective_state = GameState()
+            effective_state.dealer_hand = new_game_state.dealer_hand
+            effective_state.player_hand = [list(hand) for hand in self.last_known_player_hand]
+
+        sig = self._build_signature(effective_state)
         self._history.append(sig)
-        self._state_by_sig[sig] = new_game_state
+        self._state_by_sig[sig] = effective_state
 
         active_sigs = set(self._history)
         for old_sig in list(self._state_by_sig):
@@ -356,6 +384,14 @@ class Game:
             self.prev_game_state = self.stable_game_state
             self.stable_game_state = self._state_by_sig[most_common_sig]
             self.current_state = self.current_state.check_all_conditions(self.stable_game_state)
+
+            if self._has_player_cards(self.stable_game_state):
+                self.last_known_player_hand = [
+                    list(hand) for hand in self.stable_game_state.player_hand
+                ]
+            elif self.current_state.allows_board_clear:
+                self.last_known_player_hand = None
+
 
 if __name__ == '__main__':
     player_cards = [[Card('2'), Card('3'), Card('4')], [Card('A'), Card('Q'), Card('J')]]

@@ -9,6 +9,7 @@ import time
 class Application:
     def __init__(self, camera_source, recording_fps_count):
         self.RECORDING_FPS_COUNT = recording_fps_count
+        self.DETECTION_INTERVAL = 1.0  # rozpoznawanie kart co 1 sekundę
         self.vid = CameraManager(camera_source)
         self.CARD_NAMES = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
         self.templates = VideoProcessor.generate_templates(self.CARD_NAMES)
@@ -18,7 +19,11 @@ class Application:
         self.paused = False
         self.test_frame = None
         self.test_mode = False
-        self.game = Game(stability_frames=20)
+        self.game = Game(stability_frames=2)
+        self.current_fps = 0.0
+        self.last_det_ms = 0.0
+        self._prev_frame_time = None
+        self.cached_overlays: list[tuple[tuple[int, int, int, int], str, str | None]] = []
 
     def apply_test_mode(self, test_frame_name: str = "src/videos-photos/karty_po_splicie.jpg"):
         img = cv2.imread(filename=test_frame_name)
@@ -60,6 +65,9 @@ class Application:
             dealer_lines = ["Brak wykrytych kart krupiera"]
 
         player_hands = game_state.player_hand or []
+        if not player_hands and not state.allows_board_clear and self.game.last_known_player_hand:
+            player_hands = self.game.last_known_player_hand
+
         if player_hands:
             player_lines = []
             for idx, hand in enumerate(player_hands, start=1):
@@ -69,9 +77,13 @@ class Application:
         else:
             player_lines = ["Brak wykrytych kart gracza"]
 
+        effective_ui_state = GameState()
+        effective_ui_state.dealer_hand = dealer_hand
+        effective_ui_state.player_hand = player_hands
+
         action_lines = self._wrap_text(state.transition_message, max_chars=48)
         move_lines = []
-        for raw_line in state.get_available_moves(game_state):
+        for raw_line in state.get_available_moves(effective_ui_state):
             move_lines.extend(self._wrap_text(raw_line, max_chars=48))
 
         sections = [
@@ -95,8 +107,26 @@ class Application:
             "BLACKJACK - PANEL STANU GRY",
             (margin + 12, y + 23),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.58,
+            0.55,
             (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+        fps_text = f"FPS: {self.current_fps:.1f} | Det: {self.last_det_ms:.0f}ms"
+        fps_color = (
+            (120, 255, 140)
+            if self.current_fps >= self.RECORDING_FPS_COUNT * 0.8
+            else (80, 100, 255)
+        )
+        (fps_w, _), _ = cv2.getTextSize(fps_text, cv2.FONT_HERSHEY_SIMPLEX, 0.43, 1)
+        cv2.putText(
+            panel,
+            fps_text,
+            (margin + table_w - fps_w - 10, y + 23),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.43,
+            fps_color,
             1,
             cv2.LINE_AA,
         )
@@ -147,20 +177,36 @@ class Application:
 
         return np.hstack([left_frame, panel])
 
+    def _draw_overlays(self, display_frame: np.ndarray) -> None:
+        """Rysuje ostatnio wykryte strefy i wartości kart na bieżącej klatce wideo."""
+        scale_ratio = display_frame.shape[0] / self.DISPLAY_HEIGHT
+        font_scale = 0.45 * scale_ratio
+        font_thickness = max(1, round(scale_ratio))
+
+        for zone, rect_color, label_text in self.cached_overlays:
+            VideoProcessor.draw_predefined_rectangle(display_frame, zone, rect_color)
+            if label_text:
+                _, c_min, r_max, _ = zone
+                cv2.putText(
+                    display_frame,
+                    label_text,
+                    (c_min, r_max),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale,
+                    (255, 0, 0),
+                    font_thickness,
+                )
+
     def _process_hand_zone(
         self,
         clean_frame: np.ndarray,
-        display_frame: np.ndarray,
         zone: tuple[int, int, int, int] | None,
         rect_color: str,
         label_prefix: str,
-    ) -> tuple[list[Card], list[np.ndarray]]:
-        """Przetwarza pojedynczą strefę ręki (krupiera lub gracza), rysuje oznaczenia i zwraca wykryte karty oraz podglądy."""
+    ) -> tuple[list[Card], list[np.ndarray], tuple[tuple[int, int, int, int], str, str | None] | None]:
+        """Przetwarza pojedynczą strefę ręki (krupiera lub gracza) i zwraca wykryte karty, podglądy oraz dane ramki."""
         if zone is None:
-            return [], []
-
-        r_min, c_min, r_max, c_max = zone
-        VideoProcessor.draw_predefined_rectangle(display_frame, zone, rect_color)
+            return [], [], None
 
         crop = VideoProcessor.crop_with_bbox(clean_frame, zone)
         upright_cards = VideoProcessor.extract_upright_cards(crop)
@@ -179,38 +225,35 @@ class Application:
                 matched_names.append(matched_name)
 
         if not matched_names:
-            return [], zone_views
+            return [], zone_views, (zone, rect_color, None)
 
         cards = [Card(c) for c in matched_names]
         cards_value = calculate_hand_value(cards)
+        label_text = f"{label_prefix}: {cards_value}"
 
-        scale_ratio = display_frame.shape[0] / self.DISPLAY_HEIGHT
-        font_scale = 0.45 * scale_ratio
-        font_thickness = max(1, round(scale_ratio))
-
-        cv2.putText(
-            display_frame,
-            f"{label_prefix}: {cards_value}",
-            (c_min, r_max),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale,
-            (255, 0, 0),
-            font_thickness,
-        )
-
-        return cards, zone_views
+        return cards, zone_views, (zone, rect_color, label_text)
 
     def run(self):
         frame_interval = 1.0 / self.RECORDING_FPS_COUNT
         last_tick = time.time() - frame_interval
+        last_detection_time = 0.0
 
         try:
             while self.running:
                 now = time.time()
 
                 if not self.paused and (now - last_tick) >= frame_interval:
+                    if self._prev_frame_time is not None:
+                        dt = now - self._prev_frame_time
+                        if dt > 0:
+                            instant_fps = 1.0 / dt
+                            self.current_fps = (
+                                instant_fps
+                                if self.current_fps == 0.0
+                                else 0.8 * self.current_fps + 0.2 * instant_fps
+                            )
+                    self._prev_frame_time = now
                     last_tick = now
-                    debug_views = []
 
                     if self.test_mode:
                         clean_frame = self.test_frame.copy()
@@ -222,49 +265,65 @@ class Application:
 
                     display_frame = clean_frame.copy()
 
-                    binary_mask = VideoProcessor.convert_to_binary(
-                        clean_frame, thresholding=True, max_threshold=170
-                    )
-                    print(binary_mask.shape)
-                    dealer_zone, player_zone, split_zones = VideoProcessor.detect_game_zones(
-                        binary_mask, min_card_area=1500, split_gap=40
-                    )
-                    current_game_state = GameState()
+                    # Rozpoznawanie kart tylko raz na sekundę
+                    if (now - last_detection_time) >= self.DETECTION_INTERVAL:
+                        t_det_start = time.perf_counter()
+                        last_detection_time = now
+                        debug_views = []
+                        new_overlays = []
 
-                    # 1. Krupier
-                    dealer_cards, dealer_views = self._process_hand_zone(
-                        clean_frame, display_frame, dealer_zone, "B", "Wartosc kart krupiera"
-                    )
-                    debug_views.extend(dealer_views)
-                    if dealer_cards:
-                        current_game_state.dealer_hand = dealer_cards
-
-                    # 2. Gracz
-                    if split_zones is not None:
-                        current_game_state.player_hand = []
-                        for zone in split_zones:
-                            hand_cards, hand_views = self._process_hand_zone(
-                                clean_frame, display_frame, zone, "G", "Wartosc kart"
-                            )
-                            debug_views.extend(hand_views)
-                            if hand_cards:
-                                current_game_state.player_hand.append(hand_cards)
-
-                    if debug_views:
-                        cv2.imshow("podglad kart", np.hstack(debug_views))
-                        self.debug_window_open = True
-                    elif self.debug_window_open:
-                        cv2.destroyWindow("podglad kart")
-                        self.debug_window_open = False
-
-                    prev_state = self.game.current_state
-                    self.game.update(current_game_state)
-                    new_state = self.game.current_state
-
-                    if new_state is not prev_state:
-                        print(
-                            f"[ZMIANA STANU] {type(prev_state).__name__} -> {type(new_state).__name__}: {new_state.transition_message}"
+                        binary_mask = VideoProcessor.convert_to_binary(
+                            clean_frame, thresholding=True, max_threshold=170
                         )
+                        dealer_zone, player_zone, split_zones = VideoProcessor.detect_game_zones(
+                            binary_mask, min_card_area=1500, split_gap=40
+                        )
+                        current_game_state = GameState()
+
+                        # 1. Krupier
+                        dealer_cards, dealer_views, dealer_overlay = self._process_hand_zone(
+                            clean_frame, dealer_zone, "B", "Wartosc kart krupiera"
+                        )
+                        debug_views.extend(dealer_views)
+                        if dealer_overlay is not None:
+                            new_overlays.append(dealer_overlay)
+                        if dealer_cards:
+                            current_game_state.dealer_hand = dealer_cards
+
+                        # 2. Gracz
+                        if split_zones is not None:
+                            current_game_state.player_hand = []
+                            for zone in split_zones:
+                                hand_cards, hand_views, hand_overlay = self._process_hand_zone(
+                                    clean_frame, zone, "G", "Wartosc kart"
+                                )
+                                debug_views.extend(hand_views)
+                                if hand_overlay is not None:
+                                    new_overlays.append(hand_overlay)
+                                if hand_cards:
+                                    current_game_state.player_hand.append(hand_cards)
+
+                        self.cached_overlays = new_overlays
+
+                        if debug_views:
+                            cv2.imshow("podglad kart", np.hstack(debug_views))
+                            self.debug_window_open = True
+                        elif self.debug_window_open:
+                            cv2.destroyWindow("podglad kart")
+                            self.debug_window_open = False
+
+                        prev_state = self.game.current_state
+                        self.game.update(current_game_state)
+                        new_state = self.game.current_state
+
+                        if new_state is not prev_state:
+                            print(
+                                f"[ZMIANA STANU] {type(prev_state).__name__} -> {type(new_state).__name__}: {new_state.transition_message}"
+                            )
+
+                        self.last_det_ms = (time.perf_counter() - t_det_start) * 1000.0
+
+                    self._draw_overlays(display_frame)
 
                     orig_h, orig_w = display_frame.shape[:2]
                     target_w = int(orig_w * (self.DISPLAY_HEIGHT / orig_h))
@@ -280,6 +339,7 @@ class Application:
                     self.paused = not self.paused
                     if not self.paused:
                         last_tick = time.time() - frame_interval
+                        self._prev_frame_time = None
         finally:
             cv2.destroyAllWindows()
             self.vid.destroy()

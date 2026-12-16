@@ -5,14 +5,16 @@ from skimage.measure import label, regionprops
 from skimage.morphology import closing, opening
 from skimage.exposure import adjust_log
 import matplotlib.pyplot as plt
+
+
 class VideoProcessor:
     # przetwarzarka obrazu
-    
+
     @classmethod
     def generate_templates(cls, name_list):
         templates = {}
-        templates_shape = (300,550)
-        templates['shape'] = (300,550)
+        templates_shape = (300, 550)
+        templates['shape'] = (300, 550)
         for let in name_list:
             img = cv2.imread(f"src/normalized_cards/{let}.png", flags=cv2.IMREAD_GRAYSCALE)
             if img is None:
@@ -24,16 +26,15 @@ class VideoProcessor:
     @staticmethod
     def _is_binary(frame):
         return frame.ndim == 2 and (frame.dtype == bool or np.all((frame == 0) | (frame == 255)))
-    
+
     @classmethod
-    def convert_to_binary(cls, image: np.ndarray, thresholding = True , threshold=None, max_threshold=170):
+    def convert_to_binary(cls, image: np.ndarray, thresholding=True, threshold=None, max_threshold=170):
         '''
             Max threshold - cuts threshold to max_threshold value - only wehen threshold parameter is not used
         '''
-        if image.ndim >3 or image.ndim <2:
+        if image.ndim > 3 or image.ndim < 2:
             raise Exception("input is not an image")
-        
-        
+
         temp_frame: np.ndarray
         temp_frame = image if cls._is_binary(image) else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
@@ -42,16 +43,16 @@ class VideoProcessor:
                 thresh = min(threshold_minimum(temp_frame), max_threshold)
             else:
                 thresh = threshold
-                
+
             temp_frame = ((temp_frame > thresh) * 255).astype(np.uint8)
 
         return temp_frame
-    
+
     @classmethod
     def get_regions_from_binary(cls, binary_image: np.ndarray):
         if not cls._is_binary(binary_image):
             raise Exception('Image is not binary')
-        
+
         labels = label(binary_image, connectivity=2)
         regions = regionprops(labels)
         return regions
@@ -95,7 +96,7 @@ class VideoProcessor:
                     c2 = max(c2, oc2)
                     break
 
-            # 3. Dopasowujemy TYLKO najwyższy znak — nigdy nie spadamy na symbol koloru pod nim
+            # 3. Dopasowujemy TYLKO najwyższy znak — szukamy najlepszego dopasowania spośród wszystkich szablonów
             templates_shape = templates.get('shape')
             region_frame = img[r1:r2, c1:c2]
             resized_region_frame = cv2.resize(
@@ -191,7 +192,7 @@ class VideoProcessor:
         )
 
         return canvas
-    
+
     @classmethod
     def extract_upright_cards(
         cls,
@@ -328,11 +329,10 @@ class VideoProcessor:
 
         return upright_cards
 
-
     @classmethod
-    def detect_game_zones(cls, frame: np.ndarray,cut_borders = None, min_card_area: int = 1500, split_gap: int = 40):
+    def detect_game_zones(cls, frame: np.ndarray, cut_borders=None, min_card_area: int = 1500, split_gap: int = 40):
         '''
-        frame - binary frame or 
+        frame - binary frame or
         cur_border -> ((top and bottom),(left and right)) or (top, bottom, left, right) % of image to cut value 1-100
         '''
         def merge_bboxes(bboxes):
@@ -343,11 +343,10 @@ class VideoProcessor:
             max_r = max(b[2] for b in bboxes)
             max_c = max(b[3] for b in bboxes)
             return (min_r, min_c, max_r, max_c)
-        
-        
+
         cards_mask = frame if cls._is_binary(frame) else cls.convert_to_binary(frame)
-        
-        h, w = cards_mask.shape            
+
+        h, w = cards_mask.shape
         cards_mask = closing(cards_mask)
         if cut_borders is not None:
             if len(cut_borders) == 2:
@@ -367,7 +366,6 @@ class VideoProcessor:
             cards_mask[:, : int(w * (left / 100))] = 0
             cards_mask[:, int(w * (1 - right / 100)) :] = 0
 
-
         regions = cls.get_regions_from_binary(cards_mask)
         card_regions = [reg for reg in regions if reg.area >= min_card_area]
 
@@ -380,8 +378,6 @@ class VideoProcessor:
                 dealer_bboxes.append(reg.bbox)
             else:
                 player_bboxes.append(reg.bbox)
-
-
 
         dealer_zone = merge_bboxes(dealer_bboxes)
         player_zone = merge_bboxes(player_bboxes)
@@ -404,22 +400,22 @@ class VideoProcessor:
 
     @classmethod
     def draw_predefined_rectangle(cls, image, bbox, color_type='R'):
-        color = (255,255,255)
+        color = (255, 255, 255)
         if color_type == 'R':
-            color = (0,0,255)
+            color = (0, 0, 255)
         elif color_type == 'G':
-            color = (0,255,0)
+            color = (0, 255, 0)
         elif color_type == 'B':
-            color = (255,0,0)
-        
-        min_x, min_y,max_x,max_y = bbox
-        cv2.rectangle(image, (min_y,min_x),(max_y,max_x), color,2)    
+            color = (255, 0, 0)
+
+        min_x, min_y, max_x, max_y = bbox
+        cv2.rectangle(image, (min_y, min_x), (max_y, max_x), color, 2)
 
     @classmethod
-    def crop_with_bbox(cls, image,bbox):
+    def crop_with_bbox(cls, image, bbox):
         min_row, min_col, max_row, max_col = bbox
         return image[min_row:max_row, min_col:max_col]
-    
+
 
 if __name__ == '__main__':
     vp = VideoProcessor
@@ -433,10 +429,9 @@ if __name__ == '__main__':
 
     dealer_cards = []
     if dealer_zone is not None:
-        dealer_cards = vp.extract_upright_cards(vp.crop_with_bbox(og_image, dealer_zone))        
+        dealer_cards = vp.extract_upright_cards(vp.crop_with_bbox(og_image, dealer_zone))
         vp.draw_predefined_rectangle(og_image, dealer_zone, 'B')
-        
-        
+
     split_zones_cards = []
     if split_zones is not None:
         split_zones_cards = [
