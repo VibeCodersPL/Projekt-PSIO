@@ -276,7 +276,7 @@ class Application:
                             clean_frame, thresholding=True, max_threshold=170
                         )
                         dealer_zone, player_zone, split_zones = VideoProcessor.detect_game_zones(
-                            binary_mask, min_card_area=1500, split_gap=40
+                            binary_mask, min_card_area=3500, split_gap=70
                         )
                         current_game_state = GameState()
 
