@@ -315,7 +315,7 @@ class VideoProcessor:
             )
 
             _, warped_binary = cv2.threshold(
-                warped_gray, 175, 255, cv2.THRESH_BINARY_INV
+                warped_gray, 195, 255, cv2.THRESH_BINARY_INV
             )
 
             # Wyzerowanie zewnętrznej obwódki tła stołu bez zmiany rozmiaru karty

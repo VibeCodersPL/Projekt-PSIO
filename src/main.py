@@ -1,6 +1,6 @@
 from application import Application
 
 if __name__ == "__main__":
-    app = Application("src/videos-photos/3_3.mp4", 30)
+    app = Application("src/videos-photos/3_2-2.mp4", 30)
     # app.apply_test_mode("src/videos-photos/karty32.jpg")
     app.run()
